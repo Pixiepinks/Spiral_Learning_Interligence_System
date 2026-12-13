@@ -196,7 +196,8 @@ def replacement(old, new, compare):
     return "general-source-match" if key == f"{folder}/{digest}.{ext}" else "general-source-mismatch"
 
 
-def audit(engine, plan, compare=False, baseline=EXPECTED, remaining=REMAINING):
+def audit(engine, plan, compare=False, baseline=EXPECTED, remaining=REMAINING, *,
+          reconcile=False, historical_engine=None, probe=False):
     result = {"status": "incomplete", "manifest": "unchecked"}
     if not HEX.fullmatch(plan):
         return dict(result, manifest="invalid-plan")
@@ -223,6 +224,20 @@ def audit(engine, plan, compare=False, baseline=EXPECTED, remaining=REMAINING):
         values, current_lessons = database_snapshot(engine)
     except Exception:
         return dict(result, database="snapshot-failed")
+    if reconcile:
+        from media_reconciliation import reconcile as summarize, question_path, external
+        historical = None
+        if historical_engine is not None:
+            try:
+                historical, _ = database_snapshot(historical_engine)
+            except Exception:
+                return dict(result, historical="snapshot-failed")
+        result["reconciliation"] = summarize(values, expected, historical, slots, baseline)
+        result["question_20"] = question_path(values.get(("question", 20, "image_url")), ROOT)
+        result["external"] = {
+            "lesson_3": external(values.get(("lesson", 3, "thumbnail_url")), probe),
+            "chapter_content_1": external(values.get(("chapter_learning_content", 1, "content_url")), probe),
+        }
     fields, refs, changes, problems = Counter(), Counter(), Counter(), Counter()
     actual, content_keys, general_fields = {}, set(), set()
     reviewed_urls = {media.PREFIX + k for k in hashes}
@@ -307,9 +322,18 @@ def audit(engine, plan, compare=False, baseline=EXPECTED, remaining=REMAINING):
     failed = (objects["verified"] != len(hashes) or refs["verified"] != len(positions)
               or general_objects["verified"] != len(content_keys) or problems
               or any(reason != "general-source-match" for reason in changes))
+    if reconcile and any(result["reconciliation"]["diagnostics"].values()):
+        failed = True
     result["status"] = "investigate" if failed else "mapped-integrity-verified"
     result["decommission"] = "manual-review-required"
     return result
+
+
+def readonly_engine(url):
+    if url.startswith(("postgres://", "postgresql://")):
+        url = "postgresql+psycopg://" + url.split("://", 1)[1]
+    reviewed.require(url.startswith(("postgresql+psycopg://", "postgresql+psycopg2://")))
+    return sa.create_engine(url, hide_parameters=True, connect_args={"options": "-c default_transaction_read_only=on"})
 
 
 def main():
@@ -317,14 +341,20 @@ def main():
     parser.add_argument("--plan", required=True)
     parser.add_argument("--compare-overlap", action="store_true",
                         help="Also GET original public Supabase assets in changed reviewed fields")
+    parser.add_argument("--reconcile", action="store_true", help="Group keys and audit outstanding assets")
+    parser.add_argument("--historical", action="store_true", help="Include isolated PRE_GENERAL_DATABASE_URL")
+    parser.add_argument("--probe-youtube", action="store_true", help="Only HEAD known YouTube endpoints")
     args = parser.parse_args()
     try:
         url = os.environ["DATABASE_URL"]
-        if url.startswith(("postgres://", "postgresql://")):
-            url = "postgresql+psycopg://" + url.split("://", 1)[1]
-        reviewed.require(url.startswith(("postgresql+psycopg://", "postgresql+psycopg2://")))
-        engine = sa.create_engine(url, hide_parameters=True, connect_args={"options": "-c default_transaction_read_only=on"})
-        result = audit(engine, args.plan, args.compare_overlap)
+        engine = readonly_engine(url)
+        historical = None
+        if args.historical:
+            historical = readonly_engine(os.environ["PRE_GENERAL_DATABASE_URL"])
+            reviewed.require(historical.url != engine.url)
+        result = audit(engine, args.plan, args.compare_overlap,
+                       reconcile=args.reconcile or args.historical or args.probe_youtube,
+                       historical_engine=historical, probe=args.probe_youtube)
         host = (engine.url.host or "").lower()
         result["database_supabase_hostname"] = any(x in host for x in (".supabase.co", ".supabase.com"))
         result["railway_upload_settings_present"] = all(os.getenv(k, "").strip() for k in (

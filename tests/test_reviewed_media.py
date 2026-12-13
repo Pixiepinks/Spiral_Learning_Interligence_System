@@ -432,3 +432,16 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(report["other_changes"], {"origin-unverified": 1})
         self.assertEqual(report["reviewed_objects"], {"verified": 1})
         self.assertEqual(report["general_objects"], {"verified": 1})
+
+    def test_reconciliation_uses_authenticated_overlap_without_writes(self):
+        import final_media
+        self.sequential_migrations()
+        self.sql("PRAGMA query_only=ON")
+        with patch.object(flow, "create", side_effect=AssertionError):
+            report = final_media.audit(self.engine, self.plan, True, (1, 3, 2, 1), (), reconcile=True)
+        self.assertEqual(report["reconciliation"]["recovered_source_target_pairs"], 1)
+        self.assertEqual(report["reconciliation"]["reference_occurrences"], 1)
+        self.assertFalse(report["reconciliation"]["complete_structural_mapping"])
+        self.assertEqual(report["issues"]["general-keys-count-difference"], 1)
+        self.assertEqual(report["status"], "investigate")
+        self.assertNotIn("hidden.png", json.dumps(report))
