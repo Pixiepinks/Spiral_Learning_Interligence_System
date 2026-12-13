@@ -19,7 +19,10 @@ ERRORS = (BotoCoreError, ClientError, ValueError, OSError)
 
 
 def enabled():
-    return bool(os.getenv("AWS_S3_BUCKET_NAME") or os.getenv("AWS_ENDPOINT_URL"))
+    # A Railway service that loses its bucket references must fail closed.
+    return any(os.getenv(name) for name in (
+        "RAILWAY_SERVICE_ID", "RAILWAY_ENVIRONMENT_ID", "AWS_S3_BUCKET_NAME", "AWS_ENDPOINT_URL"
+    ))
 
 
 @lru_cache(maxsize=1)
