@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, quote_plus, urlparse
 from flask import Flask, Response, flash, jsonify, redirect, request, send_from_directory, session, url_for, get_flashed_messages
 from flask_sqlalchemy import SQLAlchemy
 from openai import OpenAI
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from email_utils import send_password_reset_email, send_welcome_email
@@ -27,10 +28,26 @@ from email_utils import send_password_reset_email, send_welcome_email
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-key-change-me")
 
-app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL")
+database_url = os.environ.get("DATABASE_URL", "").strip()
+if not database_url:
+    raise RuntimeError("DATABASE_URL is required")
+# Select Psycopg 3 consistently across SQLAlchemy versions. Preserve explicit drivers.
+if database_url.startswith(("postgres://", "postgresql://")):
+    database_url = "postgresql+psycopg://" + database_url.split("://", 1)[1]
+app.config["SQLALCHEMY_DATABASE_URI"] = database_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db = SQLAlchemy(app)
+
+
+@app.get("/healthz")
+def healthz():
+    try:
+        with db.engine.connect() as connection:
+            connection.execute(db.text("SELECT 1")).scalar_one()
+    except SQLAlchemyError:
+        return {"status": "unavailable"}, 503
+    return {"status": "ok"}, 200
 
 
 @app.route('/favicon.ico')
