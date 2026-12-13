@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLIS lesson image review</title>
+<main>
+  <h1>Lesson image {{ index }} of {{ total }}</h1>
+  <p>{{ meta.format }} · {{ meta.width }} × {{ meta.height }} · {{ meta.size }} bytes</p>
+  <p>Source checksum <code>{{ meta.sha256 }}</code></p>
+  <ul>
+  {% for slide, lesson, field, checksum, count in refs %}
+    <li>Lesson {{ lesson }}, slide {{ slide }}, {{ field }} ({{ count }} references)</li>
+  {% endfor %}
+  </ul>
+  <p>Approval allows public delivery of the original file through lesson-images.
+     Reject photographs of students, receipts, personal information and anything uncertain.</p>
+  <a href="{{ following }}">Skip this image</a>
+  <p><img src="data:image/png;base64,{{ image }}" alt="Image under review"></p>
+  <form method="post">
+    <input type="hidden" name="token" value="{{ token }}">
+    <button name="decision" value="reject" formnovalidate>Reject</button>
+    <label><input type="checkbox" name="confirmed" value="yes" required>
+      I verified the image and its uses. It is educational and safe for public access.</label>
+    <button name="decision" value="approve">Approve this image</button>
+  </form>
+</main>
+</html>
