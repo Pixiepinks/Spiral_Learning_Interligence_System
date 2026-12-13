@@ -1,16 +1,15 @@
 """Read-only discovery for the historical profile bucket. No Flask startup."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
-import io
 import json
 import os
 import re
 from urllib.parse import unquote, urlsplit
 
-from PIL import Image
 import sqlalchemy as sa
 
-from migrate_media import FIELDS, download
+from lesson_images import sanitize
+from migrate_media import FIELDS, SourceError, download
 
 BUCKET = "student-profile-images"
 SLIDE = "lesson_slide"
@@ -52,20 +51,6 @@ def provenance(path, lesson, slide):
     return None
 
 
-def image_info(data, path):
-    with Image.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
-        if image.width * image.height > 16000000 or getattr(image, "n_frames", 1) != 1:
-            raise ValueError("Unsafe preview")
-        ext = path.rsplit(".", 1)[-1].lower()
-        if image.format.lower() != {"jpg": "jpeg"}.get(ext, ext):
-            raise ValueError("Unexpected format")
-        image.load()
-        if image.getexif() or any(k.lower() in {"xmp", "comment", "xml:com.adobe.xmp"} for k in image.info):
-            raise ValueError("Embedded metadata requires separate review")
-        return dict(sha256=digest(data), size=len(data), width=image.width, height=image.height,
-                    format=image.format)
-
-
 def unique_dict(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -101,7 +86,7 @@ def normalized(text):
     return unquote(unquote(text.replace(r"\/", "/")))
 
 
-def audit_outside(table, field, row_id, text):
+def audit_outside(table, field, row_id, text, counts):
     """Classify the #495 out-of-scope references without resolving or fetching them."""
     if field.endswith("_json"):
         urls = re.findall(r'"((?:https?://|/static/|data:)[^"]*)"', text.replace(r"\/", "/"), re.I)
@@ -119,11 +104,12 @@ def audit_outside(table, field, row_id, text):
             kind = "local"
         else:
             kind = "other"
+        counts[kind] += 1
         print(json.dumps(dict(audit=kind, table=table, column=field, record_id=row_id,
                               action="unchanged")))
 
 
-def snapshot(conn, lock=False, audit=False):
+def snapshot(conn, lock=False, audit=None):
     columns = selected_columns(conn)
     if lock and conn.dialect.name == "postgresql":
         # Short final critical section only. No network I/O while writes are blocked.
@@ -135,7 +121,7 @@ def snapshot(conn, lock=False, audit=False):
     objects = defaultdict(lambda: {"refs": [], "blocked": set()})
     for name, fields in sorted(columns.items()):
         selected = sorted(fields)
-        if name == SLIDE or (audit and name in FIELDS):
+        if name == SLIDE or (audit is not None and name in FIELDS):
             selected.append("id")
         table = sa.table(name, *(sa.column(f) for f in selected))
         for row in conn.execute(sa.select(table)).mappings():
@@ -145,8 +131,8 @@ def snapshot(conn, lock=False, audit=False):
                     continue
                 if not isinstance(text, str):
                     text = json.dumps(text)
-                if audit and field in FIELDS.get(name, "").split():
-                    audit_outside(name, field, row["id"], text)
+                if audit is not None and field in FIELDS.get(name, "").split():
+                    audit_outside(name, field, row["id"], text, audit)
                 if name != SLIDE or field not in COLUMNS:
                     other.append(normalized(text))
                     continue
@@ -183,7 +169,7 @@ def snapshot(conn, lock=False, audit=False):
     return dict(objects), values
 
 
-def read_snapshot(engine, audit=False):
+def read_snapshot(engine, audit=None):
     with engine.connect() as conn, conn.begin():
         if conn.dialect.name == "postgresql":
             conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -191,19 +177,27 @@ def read_snapshot(engine, audit=False):
 
 
 def inventory(engine):
-    objects, _ = read_snapshot(engine, audit=True)
+    failures, adjustments, audit = Counter(), Counter(), Counter()
+    objects, _ = read_snapshot(engine, audit=audit)
     eligible = []
     for path, info in sorted(objects.items()):
+        flags = []
         if not info["blocked"]:
             try:
-                meta = image_info(download(prefix() + path), path)
+                _, meta = sanitize(download(prefix() + path), path)
+            except SourceError as exc:
+                info["blocked"].append(str(exc))
             except Exception:
-                info["blocked"].append("unavailable-or-invalid-image")
+                info["blocked"].append("unexpected-validation-error")
             else:
+                flags = meta["flags"]
+                adjustments.update(flags)
                 eligible.append(dict(source=prefix() + path, refs=info["refs"], metadata=meta))
-        print(json.dumps(dict(object_id=digest(path)[:16], references=sum(r[4] for r in info["refs"]),
+        failures.update(info["blocked"])
+        print(json.dumps(dict(adjustments=flags, object_id=digest(path)[:16], references=sum(r[4] for r in info["refs"]),
                               blocked=info["blocked"], eligible=not info["blocked"])))
     references = sum(ref[4] for info in objects.values() for ref in info["refs"])
     print(json.dumps(dict(unique_objects=len(objects), references=references, eligible=len(eligible),
-                          unresolved=len(objects)-len(eligible), ready=False)))
+                          unresolved=len(objects)-len(eligible), ready=False,
+                          failure_counts=failures, adjustment_counts=adjustments, audit_counts=audit)))
     return eligible

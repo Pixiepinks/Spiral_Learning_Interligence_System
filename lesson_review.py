@@ -1,12 +1,10 @@
 """Admin review of a single image at a time. Never send source URLs to the browser."""
 import base64
-import io
 import os
 import secrets
 
 from flask import Blueprint, current_app, redirect, render_template, request, session, url_for
 from itsdangerous import URLSafeTimedSerializer
-from PIL import Image
 
 import lesson_inventory as inv
 import reviewed_media as workflow
@@ -60,14 +58,9 @@ def inspect_image(batch, index):
         if request.method == "POST":
             workflow.manifest(key, {"approve": item})
             return redirect(following, 303)
-        # Show a decoded, metadata-free rendering. Never embed an original file or signed link.
-        preview = io.BytesIO()
-        with Image.open(io.BytesIO(data)) as image:
-            clean = image.convert("RGBA")
-            clean.info.clear()
-            clean.save(preview, "PNG")
+        # The form signature covers the exact checksum of these displayed bytes.
         return render_template("lesson_review.html", token=signer.dumps(binding),
-                               image=base64.b64encode(preview.getvalue()).decode(),
+                               image=base64.b64encode(data).decode(),
                                index=index + 1, total=len(items), refs=item["refs"],
                                meta=item["metadata"], following=following)
     except Exception:
