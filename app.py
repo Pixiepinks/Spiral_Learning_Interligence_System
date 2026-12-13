@@ -1,4 +1,5 @@
 import json
+import media_storage as media
 import os
 import random
 import re
@@ -38,6 +39,36 @@ app.config["SQLALCHEMY_DATABASE_URI"] = database_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db = SQLAlchemy(app)
+
+
+@app.get("/media/<path:key>")
+def serve_media(key):
+    if not media.valid_key(key):
+        return "", 404
+    folder = key.split("/", 1)[0]
+    if folder in media.PRIVATE:
+        # A known development signing key cannot authenticate private media requests.
+        if not app.secret_key or app.secret_key == "dev-secret-key-change-me":
+            return "", 403
+        if session.get("admin_logged_in") is not True:
+            student_id = session.get("student_id")
+            if not student_id:
+                return "", 403
+            if folder == "payment-proofs":
+                owned = SubscriptionPayment.query.filter_by(
+                    student_id=student_id, proof_url=request.path).first()
+            else:
+                owned = Student.query.filter_by(
+                    id=student_id, profile_image_url=request.path).first()
+            if not owned:
+                return "", 403
+    try:
+        response = redirect(media.signed_url(key))
+    except media.ERRORS:
+        return "", 503
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 @app.get("/healthz")
@@ -104,6 +135,8 @@ def save_question_image_upload(file_storage) -> tuple[str | None, str | None]:
     if size > MAX_IMAGE_UPLOAD_SIZE:
         return None, "Image size must be 2MB or less."
 
+    if media.enabled():
+        return media.upload(QUESTION_IMAGE_BUCKET, original_name, file_storage.read())
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     timestamp = int(datetime.utcnow().timestamp())
     random_part = random.randint(100000, 999999)
@@ -134,12 +167,14 @@ def upload_image_analysis_question_image_to_supabase(question_id: int, file_stor
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
 
     object_name = f"image-analysis/{question_id}/{uuid.uuid4().hex}.webp"
     image_bytes = file_storage.read()
     file_storage.stream.seek(0)
+    if media.enabled():
+        return media.upload("question-images", original_name, image_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{QUESTION_IMAGE_BUCKET}/{object_name}"
     req = Request(
         upload_url,
@@ -184,11 +219,14 @@ def upload_question_choice_image_to_supabase(question_id: int, file_storage) -> 
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, None, "Supabase storage is not configured."
 
     image_bytes = file_storage.read()
     object_name = f"questions/{question_id}/{uuid.uuid4().hex}.webp"
+    if media.enabled():
+        url, error = media.upload("question-images", original_name, image_bytes)
+        return url, original_name, error
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{QUESTION_IMAGE_BUCKET}/{object_name}"
     req = Request(
         upload_url,
@@ -1675,11 +1713,13 @@ def upload_student_profile_image_to_supabase(student_id: int, file_storage) -> t
         return None, "Profile photo size must be 2MB or less."
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
     image_bytes = file_storage.read()
     file_storage.stream.seek(0)
     object_name = f"students/{student_id}/{uuid.uuid4().hex}.{ext}"
+    if media.enabled():
+        return media.upload("student-profile-images", object_name, image_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{STUDENT_PROFILE_IMAGE_BUCKET}/{object_name}"
     content_type = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}.get(ext, file_storage.mimetype or "application/octet-stream")
     req = Request(upload_url, data=image_bytes, method="POST", headers={"Authorization": f"Bearer {supabase_key}", "apikey": supabase_key, "Content-Type": content_type, "x-upsert": "true"})
@@ -1730,12 +1770,14 @@ def upload_payment_qr_to_supabase(file_storage) -> tuple[str | None, str | None]
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured. Please set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY before uploading a QR code."
 
     qr_bytes = file_storage.read()
     file_storage.stream.seek(0)
     object_name = f"qr-codes/{uuid.uuid4().hex}.{ext}"
+    if media.enabled():
+        return media.upload("payment-assets", object_name, qr_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{PAYMENT_ASSETS_BUCKET}/{object_name}"
     req = Request(
         upload_url,
@@ -1781,13 +1823,15 @@ def upload_payment_proof_to_supabase(student_id: int, plan_type: str, file_stora
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
 
     proof_bytes = file_storage.read()
     file_storage.stream.seek(0)
     safe_plan = secure_filename(plan_type) or "subscription"
     object_name = f"student-{student_id}/{safe_plan}/{uuid.uuid4().hex}.{ext}"
+    if media.enabled():
+        return media.upload("payment-proofs", object_name, proof_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{PAYMENT_PROOF_BUCKET}/{object_name}"
     req = Request(
         upload_url,
@@ -1838,7 +1882,7 @@ def upload_lesson_image_to_supabase(lesson_id: int, slide_ref: int | str, file_s
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
 
     safe_slide_ref = secure_filename(str(slide_ref)) or "new"
@@ -1849,6 +1893,8 @@ def upload_lesson_image_to_supabase(lesson_id: int, slide_ref: int | str, file_s
 
     image_bytes = file_storage.read()
     file_storage.stream.seek(0)
+    if media.enabled():
+        return media.upload("lesson-images", original_name, image_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{LESSON_IMAGE_BUCKET}/{object_name}"
     req = Request(
         upload_url,
@@ -1896,7 +1942,7 @@ def upload_activity_image_to_supabase(lesson_id: int, slide_ref: int | str | Non
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
     bucket_name = (os.environ.get("SUPABASE_BUCKET") or LESSON_IMAGE_BUCKET or "lesson-images").strip() or "lesson-images"
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, None, "Supabase storage is not configured."
 
     safe_slide_ref = secure_filename(str(slide_ref or "temp")) or "temp"
@@ -1906,6 +1952,9 @@ def upload_activity_image_to_supabase(lesson_id: int, slide_ref: int | str | Non
 
     image_bytes = file_storage.read()
     file_storage.stream.seek(0)
+    if media.enabled():
+        url, error = media.upload("lesson-images", original_name, image_bytes)
+        return url, url.removeprefix(media.PREFIX) if url else None, error
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{bucket_name}/{object_name}"
     req = Request(
         upload_url,
@@ -1942,7 +1991,7 @@ def upload_select_color_object_image_to_supabase(lesson: "Lesson", slide_ref: in
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
     bucket_name = (os.environ.get("SUPABASE_BUCKET") or LESSON_IMAGE_BUCKET or "lesson-images").strip() or "lesson-images"
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, None, "Supabase storage is not configured."
     chapter = db.session.get(SyllabusChapter, lesson.chapter_id) if lesson and lesson.chapter_id else None
     module = db.session.get(SyllabusModule, chapter.module_id) if chapter else None
@@ -1956,6 +2005,9 @@ def upload_select_color_object_image_to_supabase(lesson: "Lesson", slide_ref: in
     object_name = f"grade-{grade_value}/module-{module_value}/chapter-{chapter_value}/select-color/{safe_slide_ref}/{safe_object_id}-{safe_variant}.png"
     image_bytes = file_storage.read()
     file_storage.stream.seek(0)
+    if media.enabled():
+        url, error = media.upload("lesson-images", original_name, image_bytes)
+        return url, url.removeprefix(media.PREFIX) if url else None, error
     req = Request(f"{supabase_url.rstrip('/')}/storage/v1/object/{bucket_name}/{object_name}", data=image_bytes, method="POST", headers={"Authorization": f"Bearer {supabase_key}", "apikey": supabase_key, "Content-Type": IMAGE_CONTENT_TYPE_BY_EXT[ext], "x-upsert": "true"})
     try:
         urlopen(req, timeout=30).read()
@@ -2036,7 +2088,7 @@ def upload_lesson_instruction_audio_to_supabase(lesson_id: int, slide_ref: int |
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, detailed_error("Supabase storage is not configured or upload key is missing.", size)
 
     audio_bytes = file_storage.read()
@@ -2044,6 +2096,8 @@ def upload_lesson_instruction_audio_to_supabase(lesson_id: int, slide_ref: int |
     if not audio_bytes:
         return None, detailed_error("uploaded file read produced empty bytes", size)
 
+    if media.enabled():
+        return media.upload("lesson-audio", object_name, audio_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{bucket_name}/{object_name}"
     req = Request(
         upload_url,
@@ -3106,11 +3160,13 @@ def upload_profile_image_to_supabase(student_id: int, image_bytes: bytes, conten
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
     bucket_name = (os.environ.get("SUPABASE_BUCKET") or "student-profile-images").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
     ext_map = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
     ext = ext_map.get(content_type, "webp")
     object_name = secure_filename(f"student_{student_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.{ext}")
+    if media.enabled():
+        return media.upload("student-profile-images", object_name, image_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{bucket_name}/{object_name}"
     req = Request(
         upload_url,
@@ -3135,7 +3191,7 @@ def upload_subject_image_to_supabase(subject_id: int | None, medium_key: str, im
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
     bucket_name = "subject-images"
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
     ext_map = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
     ext = ext_map.get(content_type, "webp")
@@ -3143,6 +3199,8 @@ def upload_subject_image_to_supabase(subject_id: int | None, medium_key: str, im
     object_name = secure_filename(
         f"subject_{subject_ref}_{medium_key}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.{ext}"
     )
+    if media.enabled():
+        return media.upload("subject-images", object_name, image_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{bucket_name}/{object_name}"
     req = Request(
         upload_url,
@@ -3167,12 +3225,14 @@ def upload_module_image_to_supabase(module_id: int | None, medium_key: str, imag
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
     bucket_name = "module-images"
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
     ext_map = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
     ext = ext_map.get(content_type, "webp")
     module_ref = module_id if module_id else "new"
     object_name = secure_filename(f"module_{module_ref}_{medium_key}.{ext}")
+    if media.enabled():
+        return media.upload("module-images", object_name, image_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{bucket_name}/{object_name}"
     req = Request(upload_url, data=image_bytes, method="POST", headers={
         "Authorization": f"Bearer {supabase_key}",
@@ -3213,7 +3273,7 @@ def upload_chapter_image_to_supabase(chapter_id: int | None, file_storage) -> tu
 
     supabase_url = (os.environ.get("SUPABASE_URL") or "").strip()
     supabase_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
-    if not supabase_url or not supabase_key:
+    if not media.enabled() and (not supabase_url or not supabase_key):
         return None, "Supabase storage is not configured."
 
     timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S%f")
@@ -3221,6 +3281,8 @@ def upload_chapter_image_to_supabase(chapter_id: int | None, file_storage) -> tu
     object_name = secure_filename(f"chapter_{chapter_ref}_{timestamp}.{ext}" if chapter_id else f"chapter_{timestamp}.{ext}")
     image_bytes = file_storage.read()
     file_storage.stream.seek(0)
+    if media.enabled():
+        return media.upload("chapter-images", object_name, image_bytes)
     upload_url = f"{supabase_url.rstrip('/')}/storage/v1/object/{CHAPTER_IMAGE_BUCKET}/{object_name}"
     req = Request(upload_url, data=image_bytes, method="POST", headers={
         "Authorization": f"Bearer {supabase_key}",
@@ -17926,7 +17988,7 @@ def admin_lesson_builder_new():
       <label>Lesson Title (EN) <input type='text' name='lesson_title_en' required></label><br><br>
       <label>Lesson Title (SI) <input type='text' name='lesson_title_si' required></label><br><br>
       <label>Lesson Type <input type='text' name='lesson_type' value='standard' required></label><br><br>
-      <label>Thumbnail URL <input type='url' name='thumbnail_url'></label><br><br>
+      <label>Thumbnail URL <input type='text' inputmode='url' pattern='(https?://|/media/).+' name='thumbnail_url'></label><br><br>
       <label>Estimated Minutes <input type='number' name='estimated_minutes' value='10' min='1'></label><br><br>
       <label>XP Reward <input type='number' name='xp_reward' value='10' min='0'></label><br><br>
       <label><input type='checkbox' name='is_premium_only' value='1'> Premium Only Lesson</label><br><br>
@@ -19334,10 +19396,10 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
       <label>Title SI <input type='text' name='title_si' value='{escape(slide.title_si) if slide and slide.title_si else ''}'></label><br><br>
       <label>Content EN <textarea name='content_en' rows='4' cols='70'>{escape(slide.content_en) if slide and slide.content_en else ''}</textarea></label><br><br>
       <label>Content SI <textarea name='content_si' rows='4' cols='70'>{escape(slide.content_si) if slide and slide.content_si else ''}</textarea></label><br><br>
-      <label>Image URL <input type='url' name='image_url' value='{escape(slide.image_url) if slide and slide.image_url else ''}'></label><br><br>
+      <label>Image URL <input type='text' inputmode='url' pattern='(https?://|/media/).+' name='image_url' value='{escape(slide.image_url) if slide and slide.image_url else ''}'></label><br><br>
       <label>Video URL (Sinhala) <input type='url' name='video_url_si' value='{escape((slide.video_url_si or slide.video_url) if slide and (slide.video_url_si or slide.video_url) else '')}'></label><br><br>
       <label>Video URL (English) <input type='url' name='video_url_en' value='{escape(slide.video_url_en) if slide and slide.video_url_en else ''}'></label><br><br>
-      <label>Audio URL <input type='url' name='audio_url' value='{escape(slide.audio_url) if slide and slide.audio_url else ''}'></label><br><br>
+      <label>Audio URL <input type='text' inputmode='url' pattern='(https?://|/media/).+' name='audio_url' value='{escape(slide.audio_url) if slide and slide.audio_url else ''}'></label><br><br>
       <fieldset id='drawingActivityBuilder' style='border:1px solid #ddd6fe;border-radius:12px;padding:14px;max-width:900px;margin-bottom:18px;background:#f5f3ff;'>
         <legend><strong>Drawing Activity</strong></legend>
         <label style='display:block;font-weight:700;'>Activity Instruction
@@ -19366,7 +19428,7 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
           <textarea name='coloring_activity_instruction_si' rows='3' cols='70' lang='si' dir='auto' style='display:block;width:100%;margin-top:6px;'>{escape(coloring_instruction_si)}</textarea>
         </label>
         <label style='display:block;font-weight:700;margin-bottom:10px;'>Canvas Image URL
-          <input type='url' name='coloring_activity_existing_image_url' value='{escape(coloring_image_url)}' placeholder='https://.../coloring-canvas.png' style='display:block;width:100%;margin-top:6px;'>
+          <input type='text' inputmode='url' pattern='(https?://|/media/).+' name='coloring_activity_existing_image_url' value='{escape(coloring_image_url)}' placeholder='https://.../coloring-canvas.png' style='display:block;width:100%;margin-top:6px;'>
         </label>
         <label style='display:block;font-weight:700;margin-bottom:10px;'>Upload PNG/JPG Canvas
           <input type='file' name='coloring_activity_image' accept='.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp' style='display:block;margin-top:6px;'>
@@ -19417,9 +19479,9 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
                 <label style='font-weight:800;'><input type='radio' name='sacco_correct_index' value='${{idx}}' ${{obj.correct ? 'checked' : ''}}> Correct answer</label>
               </div>
               <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:10px;'>
-                <label>Black & white image URL <input type='url' name='sacco_existing_image_bw' value='${{esc(obj.image_bw)}}' style='width:100%;'></label>
+                <label>Black & white image URL <input type='text' inputmode='url' pattern='(https?://|/media/).+' name='sacco_existing_image_bw' value='${{esc(obj.image_bw)}}' style='width:100%;'></label>
                 <label>Upload black & white image <input type='file' name='sacco_image_bw' accept='.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp'></label>
-                <label>Color image URL <input type='url' name='sacco_existing_image_color' value='${{esc(obj.image_color)}}' style='width:100%;'></label>
+                <label>Color image URL <input type='text' inputmode='url' pattern='(https?://|/media/).+' name='sacco_existing_image_color' value='${{esc(obj.image_color)}}' style='width:100%;'></label>
                 <label>Upload color image <input type='file' name='sacco_image_color' accept='.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp'></label>
               </div>
               <label style='display:block;margin-top:10px;'>Success text <input name='sacco_success_text' value='${{esc(obj.success_text)}}' lang='si' dir='auto' style='width:100%;'></label>
@@ -19505,7 +19567,7 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
       <p style='max-width:760px;color:#475569;'>For <strong>image_grid</strong>, uploaded image URLs and captions are saved automatically in this JSON field as <code>{{"type":"image_grid","images":[...]}}</code>.</p>
       <fieldset style='border:1px solid #cbd5e1;border-radius:12px;padding:14px;max-width:900px;margin-bottom:18px;'>
         <legend><strong>Image Grid Gallery</strong></legend>
-        <p>Use only PNG, JPG, JPEG, or WebP. Each image must be 5MB or less. Files are uploaded to Supabase Storage bucket <code>lesson-images</code>.</p>
+        <p>Use only PNG, JPG, JPEG, or WebP. Each image must be 5MB or less. Files are uploaded to lesson media storage.</p>
         <style>.image-grid-admin-row{{display:grid;grid-template-columns:90px 1fr 1fr auto;gap:10px;align-items:center;margin:10px 0;padding:10px;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc}}.image-grid-admin-row img{{width:78px;height:78px;object-fit:cover;border-radius:10px}}.image-grid-new-row{{display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:10px;align-items:end;margin:10px 0}}@media(max-width:760px){{.image-grid-admin-row,.image-grid-new-row{{grid-template-columns:1fr}}}}</style>
         <h4>Existing Images</h4>
         {existing_grid_html or '<p>No images saved for this grid yet.</p>'}
@@ -19532,7 +19594,7 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
       </fieldset>
       <fieldset id='dragCircleSizeMatchBuilder' style='border:1px solid #bfdbfe;border-radius:12px;padding:14px;max-width:900px;margin-bottom:18px;background:#eff6ff;'>
         <legend><strong>Drag & Drop Circle Size Match Images</strong></legend>
-        <p>Upload PNG, JPG, JPEG, or WebP files. Each image must be 1MB or less and uploads to Supabase Storage bucket <code>lesson-images</code>. Public URLs are generated automatically and saved into each item's <code>image_url</code> in Activity JSON.</p>
+        <p>Upload PNG, JPG, JPEG, or WebP files. Each image must be 1MB or less and uploads to lesson media storage. Public URLs are generated automatically and saved into each item's <code>image_url</code> in Activity JSON.</p>
         <style>.drag-circle-image-row{{display:grid;grid-template-columns:112px 1fr;gap:14px;align-items:center;margin:10px 0;padding:12px;border:1px solid #dbeafe;border-radius:14px;background:#fff}}.drag-circle-image-preview-wrap{{width:96px;min-height:96px;display:grid;place-items:center}}.drag-circle-existing-preview,.drag-circle-new-preview{{width:92px;height:92px;object-fit:cover;border-radius:999px;box-shadow:0 8px 18px rgba(15,23,42,.14);background:#fff}}.drag-circle-empty-preview{{width:92px;height:92px;border:2px dashed #93c5fd;border-radius:999px;display:grid;place-items:center;text-align:center;color:#1d4ed8;font-size:12px;background:#dbeafe}}@media(max-width:760px){{.drag-circle-image-row{{grid-template-columns:1fr}}}}</style>
         {drag_upload_rows_html}
         <p style='color:#1d4ed8;'>When editing a slide, existing uploaded images are shown above. Choose a new file only for the item image you want to replace.</p>
@@ -19561,7 +19623,7 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
       </script>
       <fieldset id='sortBySizeMangoBuilder' style='border:1px solid #fbbf24;border-radius:12px;padding:14px;max-width:980px;margin-bottom:18px;background:#fffbeb;'>
         <legend><strong>Sort by Size – Mango Baskets</strong></legend>
-        <p>Upload the background, mango, and basket images to Supabase Storage bucket <code>lesson-images</code>. The student player uses these uploaded URLs only.</p>
+        <p>Upload the background, mango, and basket images to lesson media storage. The student player uses these uploaded URLs only.</p>
         <style>.mango-admin-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}}.mango-upload-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-top:12px}}.mango-upload-card{{border:1px solid #fde68a;border-radius:14px;background:#fff;padding:12px}}.mango-upload-card img,.mango-preview{{width:100%;height:110px;object-fit:contain;border-radius:12px;background:#f8fafc;box-shadow:0 8px 18px rgba(15,23,42,.10)}}.mango-empty-preview{{height:110px;border:2px dashed #f59e0b;border-radius:12px;display:grid;place-items:center;color:#92400e;background:#fef3c7;font-weight:800;text-align:center}}.mango-upload-card label{{display:block;margin-top:8px;font-weight:700}}</style>
         <div class='mango-admin-grid'>
           <label>Title EN <input type='text' name='mango_title_en' value='{escape(mango_title_en)}' style='width:100%;'></label>
@@ -19610,7 +19672,7 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
       </script>
       <fieldset id='dragColorMatchBuilder' style='border:1px solid #fde68a;border-radius:12px;padding:14px;max-width:980px;margin-bottom:18px;background:#fffbeb;'>
         <legend><strong>Drag Color Match Activity</strong></legend>
-        <p>Upload unlimited balloon images and hand drop-zone images to Supabase Storage bucket <code>lesson-images</code>. Colors are matched by <code>correct_color</code> and <code>accept_color</code> (for example: red, blue, yellow).</p>
+        <p>Upload unlimited balloon images and hand drop-zone images to lesson media storage. Colors are matched by <code>correct_color</code> and <code>accept_color</code> (for example: red, blue, yellow).</p>
         <style>.drag-color-admin-row,.drag-color-new-row{{display:grid;grid-template-columns:92px repeat(4,minmax(120px,1fr)) auto;gap:10px;align-items:center;margin:10px 0;padding:12px;border:1px solid #fde68a;border-radius:14px;background:#fff}}.drag-color-admin-row img,.drag-color-preview{{width:78px;height:78px;object-fit:contain;border-radius:18px;box-shadow:0 8px 18px rgba(15,23,42,.12);background:#f8fafc}}.drag-color-new-row{{grid-template-columns:92px 1.2fr repeat(3,minmax(120px,1fr)) auto}}.drag-color-field-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}}.drag-color-remove-row{{border:none;border-radius:10px;background:#fee2e2;color:#991b1b;font-weight:800;padding:8px 10px;cursor:pointer}}@media(max-width:900px){{.drag-color-admin-row,.drag-color-new-row{{grid-template-columns:1fr}}}}</style>
         <div class='drag-color-field-grid'>
           <label>Title EN <input type='text' name='drag_color_title_en' value='{escape(drag_color_title_en)}' style='width:100%;'></label>
@@ -19759,7 +19821,7 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
         <div class='sc-section'>
           <div class='sc-section-title'><div><h4>Base image and zone editor</h4><p>Draw rectangles on the displayed image; saved values use natural image coordinates.</p></div><span id='selectColorZoneStatus' class='sc-zone-status'>Load an image to start.</span></div>
           <div class='sc-grid'>
-            <label class='sc-field full'><span>Base Image URL</span><input id='selectColorBaseUrl' type='url' name='select_color_existing_base_image_url' value='{escape(select_color_activity.get("base_image_url") or "")}' placeholder='https://.../kite-activity.png'></label>
+            <label class='sc-field full'><span>Base Image URL</span><input id='selectColorBaseUrl' type='text' inputmode='url' pattern='(https?://|/media/).+' name='select_color_existing_base_image_url' value='{escape(select_color_activity.get("base_image_url") or "")}' placeholder='https://.../kite-activity.png'></label>
             <label class='sc-field sc-file-card full'><span>Upload Base Image</span><input id='selectColorBaseUpload' type='file' name='select_color_base_image' accept='.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp'><small class='sc-help'>The preview appears immediately. After saving, the backend uploads the file and stores its public URL.</small></label>
           </div>
           <div class='sc-tools' style='margin:14px 0;'>
@@ -19994,7 +20056,7 @@ def admin_lesson_builder_slide_form(lesson_id: int | None = None, slide_id: int 
       <script>(function(){{const typeSelect=document.getElementById('slideTypeSelect');const builder=document.getElementById('fishTankMoreBuilder');function toggle(){{if(builder&&typeSelect)builder.style.display=typeSelect.value==='fish_tank_more_activity'?'block':'none';}}typeSelect?.addEventListener('change',toggle);toggle();}})();</script>
       <fieldset id='tapCorrectPictureBuilder' style='border:1px solid #bbf7d0;border-radius:12px;padding:14px;max-width:900px;margin-bottom:18px;background:#f0fdf4;'>
         <legend><strong>Tap Correct Picture Activity</strong></legend>
-        <p>Upload PNG, JPG, JPEG, or WebP files. Each image must be 1MB or less and uploads to Supabase Storage bucket <code>lesson-images</code>.</p>
+        <p>Upload PNG, JPG, JPEG, or WebP files. Each image must be 1MB or less and uploads to lesson media storage.</p>
         <style>.tap-picture-admin-row,.tap-picture-new-row{{display:grid;grid-template-columns:96px 1fr auto;gap:12px;align-items:center;margin:10px 0;padding:12px;border:1px solid #dcfce7;border-radius:14px;background:#fff}}.tap-picture-admin-row img,.tap-picture-preview{{width:84px;height:84px;object-fit:cover;border-radius:14px;box-shadow:0 8px 18px rgba(15,23,42,.12)}}.tap-picture-new-row{{grid-template-columns:96px 1.4fr 1fr auto}}.tap-correct-label{{font-weight:700;color:#166534}}.tap-remove-row{{border:none;border-radius:10px;background:#fee2e2;color:#991b1b;font-weight:800;padding:8px 10px;cursor:pointer}}@media(max-width:760px){{.tap-picture-admin-row,.tap-picture-new-row{{grid-template-columns:1fr}}}}</style>
         <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;'>
           <label>Title EN <input type='text' name='tap_title_en' value='{escape(tap_title_en)}' style='width:100%;'></label>
