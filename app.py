@@ -1,5 +1,6 @@
 import json
 import media_storage as media
+from lesson_review import review as lesson_review_blueprint
 import os
 import random
 import re
@@ -27,6 +28,7 @@ from werkzeug.utils import secure_filename
 from email_utils import send_password_reset_email, send_welcome_email
 
 app = Flask(__name__)
+app.register_blueprint(lesson_review_blueprint)
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-key-change-me")
 
 database_url = os.environ.get("DATABASE_URL", "").strip()
