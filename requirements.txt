@@ -6,3 +6,5 @@ psycopg[binary]>=3.2.3,<4
 psycopg2-binary
 openai
 resend
+boto3>=1.36,<2
+requests>=2.32,<3
