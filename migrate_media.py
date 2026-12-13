@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import requests
 import sqlalchemy as sa
+from urllib3.exceptions import ReadTimeoutError
 
 import media_storage as media
 
@@ -27,17 +28,50 @@ PRIVATE_FIELDS = {"profile_image_url": "student-profile-images", "proof_url": "p
 LIMIT = 10 * 1024 * 1024
 
 
+class SourceError(ValueError):
+    """Do not let exception text become a URL or metadata disclosure channel."""
+
+    codes = {
+        "http-401", "http-403", "http-404", "http-429", "http-server-error",
+        "http-other", "http-redirect", "network-connection", "network-timeout",
+        "network-transfer", "source-size-limit", "empty-source", "unsupported-format",
+        "image-decode-failed", "excessive-dimensions", "animated-or-multiframe",
+        "invalid-color-profile", "sanitization-failed",
+    }
+
+    def __init__(self, code):
+        super().__init__(code if code in self.codes else "unexpected-validation-error")
+
+
 def download(url):
-    # Only public URLs at the exact configured origin. Never forward service-role credentials.
-    with requests.get(url, stream=True, timeout=(5, 30), allow_redirects=False) as response:
-        if response.status_code != 200:
-            raise ValueError("Source unavailable")
-        data = bytearray()
-        for chunk in response.iter_content(65536):
-            data.extend(chunk)
-            if len(data) > LIMIT:
-                raise ValueError("Source too large")
-        return bytes(data)
+    # Never forward service-role credentials or follow redirects.
+    try:
+        with requests.get(url, stream=True, timeout=(5, 30), allow_redirects=False) as response:
+            status = response.status_code
+            if 300 <= status < 400:
+                raise SourceError("http-redirect")
+            if status != 200:
+                if status in (401, 403, 404, 429):
+                    raise SourceError(f"http-{status}")
+                raise SourceError("http-server-error" if 500 <= status < 600 else "http-other")
+            length = response.headers.get("Content-Length", "")
+            if length.isdecimal() and int(length) > LIMIT:
+                raise SourceError("source-size-limit")
+            data = bytearray()
+            for chunk in response.iter_content(65536):
+                if len(data) + len(chunk) > LIMIT:
+                    raise SourceError("source-size-limit")
+                data.extend(chunk)
+            return bytes(data)
+    except (requests.Timeout, TimeoutError) as exc:
+        raise SourceError("network-timeout") from exc
+    except requests.ConnectionError as exc:
+        # requests wraps read timeouts during iter_content as ConnectionError.
+        if exc.args and isinstance(exc.args[0], ReadTimeoutError):
+            raise SourceError("network-timeout") from exc
+        raise SourceError("network-connection") from exc
+    except requests.RequestException as exc:
+        raise SourceError("network-transfer") from exc
 
 
 def migrate(engine, origin, mode):

@@ -1,4 +1,5 @@
 import ast
+import base64
 from contextlib import redirect_stdout
 import io
 import json
@@ -90,7 +91,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(page.status_code, 200)
         self.assertIn("no-store", page.headers["Cache-Control"])
         self.assertNotIn(self.source.encode(), page.data)
-        self.assertIn(b"data:image/png", page.data)
+        embedded = re.search(rb'data:image/([a-z]+);base64,([^"]+)', page.data)
+        self.assertEqual(embedded[1].decode(), self.item["metadata"]["format"].lower())
+        self.preview = base64.b64decode(embedded[2], validate=True)
         token = re.search(rb'name="token" value="([^"]+)"', page.data)[1].decode()
         form = dict(token=token, confirmed="yes", decision="approve")
         self.assertEqual(self.client.post(self.url, data={**form, "token": "bad"}).status_code, 409)
@@ -239,3 +242,71 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual((len(items), count), (1, 2))
         changes = flow.build_changes(items, *inv.read_snapshot(self.engine))
         self.assertEqual(changes[0][3], mixed.replace(self.source, "/media/" + items[0]["destination"]))
+
+    def test_exact_sanitized_preview_is_copied_and_bound_to_source(self):
+        stream = io.BytesIO()
+        Image.new("RGBA", (6, 2), (50, 10, 90, 30)).save(
+            stream, "WEBP", lossless=True, xmp=b"private-source-tag")
+        source = stream.getvalue()
+        self.download.return_value = source
+        self.approve()
+        meta = self.item["metadata"]
+        self.assertTrue(self.item["destination"].endswith(".webp"))
+        self.assertEqual(meta["source_sha256"], inv.digest(source))
+        self.assertEqual(meta["destination_sha256"], inv.digest(self.preview))
+        self.assertNotEqual(source, self.preview)
+        self.assertNotIn(b"private-source-tag", self.preview)
+        self.assertNotIn("private-source-tag", self.output.getvalue())
+        summary = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertEqual(summary["adjustment_counts"], {"extension-mismatch": 1, "metadata-xmp": 1})
+        self.assertEqual(summary["failure_counts"], {})
+        # A metadata-only edit still invalidates the source binding.
+        self.download.return_value = self.preview
+        with self.assertRaises(ValueError):
+            flow.prepare(self.engine, self.batch, "copy", self.plan)
+        self.download.return_value = source
+        items = flow.prepare(self.engine, self.batch, "copy", self.plan)
+        self.assertEqual(self.files[self.item["destination"]], self.preview)
+        self.files[self.item["destination"]] = source
+        with self.assertRaises(ValueError):
+            flow.prepare(self.engine, self.batch, "apply", self.plan)
+        self.files[self.item["destination"]] = self.preview
+        flow.apply(self.engine, items, self.plan)
+        backup = flow.manifest("rollback-" + self.plan)
+        self.assertEqual(backup["items"][0]["metadata"], meta)
+        flow.restore_or_verify(self.engine, self.plan, True)
+        self.assertEqual(inv.read_snapshot(self.engine)[1][4, "image_url"], self.source)
+
+    def test_inventory_reason_counts_and_redaction(self):
+        for n in range(2):
+            path = self.source.replace("-example", "-sensitive" + str(n))
+            self.sql("insert into lesson_slide values(?,9,?,null)", (10+n, path))
+        for n in range(9):
+            url = "/static/sensitive.png" if n < 7 else "https://sensitive.invalid/secret"
+            self.sql("insert into lesson_slide values(?,9,?,null)", (20+n, url))
+        self.sql("update lesson_slide set activity_json=null")
+        self.download.side_effect = [inv.SourceError("http-404"), inv.SourceError("http-404"),
+                                     RuntimeError("sensitive.invalid/secret")]
+        with patch.object(media, "storage") as storage:
+            self.assertEqual(inv.inventory(self.engine), [])
+            storage.assert_not_called()
+        raw = self.output.getvalue()
+        for text in ("sensitive", "secret", "example.png", "https://"):
+            self.assertNotIn(text, raw)
+        summary = json.loads(raw.splitlines()[-1])
+        self.assertEqual(summary["audit_counts"], {"local": 7, "external": 2})
+        self.assertEqual(summary["failure_counts"], {"http-404": 2, "unexpected-validation-error": 1})
+        self.assertEqual(summary["unresolved"], 3)
+
+    def test_old_review_does_not_authorize_new_pipeline(self):
+        batch = "1" * 32
+        flow.manifest(batch + "/inventory", dict(expires=9999999999, items=[{}]))
+        with self.assertRaises(ValueError):
+            flow.batch_items(batch)
+
+    def test_changed_encoder_output_is_rejected(self):
+        self.approve()
+        changed = dict(self.item["metadata"], destination_sha256=inv.digest(b"other"))
+        with patch.object(flow, "sanitize", return_value=(b"other", changed)), self.assertRaises(ValueError):
+            flow.prepare(self.engine, self.batch, "copy", self.plan)
+        self.assertNotIn(self.item["destination"], self.files)

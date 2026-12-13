@@ -44,10 +44,46 @@ and slide-ID folders with generated names, or grade/module/chapter select-color
 paths. The latter have no lesson ID. New and temporary slide paths may lack
 a permanent slide ID. These patterns only determine review eligibility.
 Unknown paths, noncanonical JSON contexts, conflicting usage, unreadable files
-and unsupported image metadata stay unresolved. Reference checks compare
+and failed sanitization stay unresolved. Reference checks compare
 paths across mapped fields and additional sensitive and URL columns, including
 escaped aliases. They cannot identify unrelated copies under different names
 or determine whether a pictured person is a student.
+
+### Phase 3.1 validation report
+
+Run inventory first. The last JSON line contains the following counts.
+
+* `failure_counts` groups blockers by code, once per distinct source per reason.
+  A source can have several reference blockers. A blocked source is never
+  downloaded for inspection. HTTP statuses 401, 403, 404, 429, redirects and
+  server errors have separate codes. Network timeouts, connection failures,
+  transfer failures, empty files and the 10 MiB input limit are distinguished.
+  Unsupported formats, decode errors, excessive dimensions (over 16 million
+  pixels), animation, bad color profiles and failed sanitization stay blocked.
+* `adjustment_counts` counts extension mismatches and EXIF, XMP, comment
+  and other metadata detected on eligible objects. An image may contribute
+  to several counts. These are recoverable findings, not approvals.
+* `audit_counts` groups external, local, inline and other out-of-scope
+  references. Compare with the previous seven local and two external links.
+  The audit does not fetch or rewrite those links.
+
+The historical select-color uploader (bcfb018) used .png even for JPEG or
+WebP bytes. The other historical lesson handlers preserved uploaded bytes
+including metadata. Neither establishes how many production files are affected.
+
+The review pipeline applies orientation before removing metadata. Rotations
+of 90 or 270 degrees swap stored width and height. It preserves displayed
+dimensions and alpha, converts embedded color profiles to sRGB, and exports
+fresh PNG, lossless WebP or high-quality JPEG pixels. JPEG re-encoding may
+introduce small differences. The verified format determines the extension.
+Metadata stripping cannot remove information visible in the image.
+
+Create fresh review batches after upgrading from Phase 3. Original and
+sanitized SHA-256 values, format and pipeline version are bound to each
+decision and retained in encrypted rollback records. The server regenerates
+and checks the exact bytes on preview, approval, plan, copy and apply. A file
+or encoder change that changes either digest requires fresh review. Keep the
+same deployed build through the batch. Earlier rollback records remain usable.
 
 ## 2. Create a review and inspect each image
 
@@ -60,7 +96,7 @@ Railway bucket. It does not copy images or update database rows. Open the
 printed /admin/lesson-media/... path on the same HTTPS host as the administrator
 login. The final 32 characters are the batch ID. Review each image, checksum
 and usage. Approve only known educational images safe for public delivery,
-including any original metadata. Reject or skip any personal, financial,
+based on the exact sanitized preview. Reject or skip any personal, financial,
 ambiguous or incorrectly assigned image. No bulk approval is available.
 
 The form expires after 15 minutes. Reload it to continue. Decisions are
@@ -88,7 +124,7 @@ PLAN='REPLACE_WITH_64_CHARACTER_PLAN'
 /app/.venv/bin/python reviewed_media.py copy --batch "$BATCH" --plan "$PLAN"
 ```
 
-Copy writes approved originals only, using random immutable lesson keys.
+Copy writes approved sanitized bytes only, using random immutable lesson keys.
 It requires conditional writes and verifies each destination by reading it
 back. Retries reuse matching copies. A mismatch stops the process. Only the
 database apply step changes lesson links. Treat copied lesson keys as public

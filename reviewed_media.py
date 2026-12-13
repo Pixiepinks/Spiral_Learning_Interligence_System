@@ -13,6 +13,7 @@ from cryptography.fernet import Fernet
 import sqlalchemy as sa
 
 import lesson_inventory as inv
+from lesson_images import EXTENSIONS, PIPELINE, sanitize
 import media_storage as media
 from migrate_media import migrate
 
@@ -68,16 +69,16 @@ def new_review(items):
     require(items)
     batch = secrets.token_hex(16)
     for item in items:
-        ext = item["source"].rsplit(".", 1)[1].lower()
+        ext = EXTENSIONS[item["metadata"]["format"]]
         item["destination"] = f"lesson-images/{secrets.token_hex(16)}.{ext}"
-    manifest(batch + "/inventory", dict(expires=int(time.time()) + 7 * 86400, items=items))
+    manifest(batch + "/inventory", dict(pipeline=PIPELINE, expires=int(time.time()) + 7 * 86400, items=items))
     return batch
 
 
 def batch_items(batch):
     require(re.fullmatch("[0-9a-f]{32}", batch))
     review = manifest(batch + "/inventory")
-    require(review["expires"] > time.time())
+    require(review.get("pipeline") == PIPELINE and review["expires"] > time.time())
     return review["items"]
 
 
@@ -88,13 +89,16 @@ def check_refs(item, objects):
     require(objects.get(path) == {"refs": item["refs"], "blocked": []})
     key = item["destination"]
     require(key.startswith("lesson-images/") and media.valid_key(key))
-    require(key.rsplit(".", 1)[1] == path.rsplit(".", 1)[1].lower())
+    require(key.rsplit(".", 1)[1] == EXTENSIONS[item["metadata"]["format"]])
 
 
 def checked_bytes(item):
     data = inv.download(item["source"])
-    require(inv.image_info(data, item["source"]) == item["metadata"])
-    return data
+    require(inv.digest(data) == item["metadata"]["source_sha256"])
+    sanitized, metadata = sanitize(data, item["source"])
+    require(metadata == item["metadata"])
+    require(inv.digest(sanitized) == item["metadata"]["destination_sha256"])
+    return sanitized
 
 
 def decision_key(batch, index):
@@ -118,7 +122,10 @@ def approved(engine, batch):
 
 
 def verify_copy(item):
-    require(inv.digest(read(item["destination"])) == item["metadata"]["sha256"])
+    # Old rollback records can still be verified but cannot authorize a new copy.
+    meta = item["metadata"]
+    checksum = meta["destination_sha256"] if "pipeline" in meta else meta["sha256"]
+    require(inv.digest(read(item["destination"])) == checksum)
 
 
 def prepare(engine, batch, mode, expected):
