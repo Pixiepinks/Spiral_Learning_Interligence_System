@@ -59,8 +59,9 @@ class ReviewTests(unittest.TestCase):
         self.client = self.app.test_client()
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
 
-    def put_object(self, Bucket, Key, Body, IfNoneMatch, **kwargs):
-        self.assertEqual(IfNoneMatch, "*")
+    def put_object(self, Bucket, Key, Body, IfNoneMatch=None, **kwargs):
+        if not re.fullmatch(r"lesson-images/[a-f0-9]{64}\.png", Key):
+            self.assertEqual(IfNoneMatch, "*")
         self.assertNotIn(Key, self.files)
         self.files[Key] = Body
 
@@ -310,3 +311,124 @@ class ReviewTests(unittest.TestCase):
         with patch.object(flow, "sanitize", return_value=(b"other", changed)), self.assertRaises(ValueError):
             flow.prepare(self.engine, self.batch, "copy", self.plan)
         self.assertNotIn(self.item["destination"], self.files)
+
+    def sequential_migrations(self):
+        import final_media as final
+        origin = "https://example.supabase.co"
+        self.enterContext(patch.dict(os.environ, SUPABASE_URL=origin, SUPABASE_BUCKET=inv.BUCKET))
+        self.source = self.source.replace("https://example.invalid", origin)
+        self.original = self.original.replace("https://example.invalid", origin).replace(
+            "/static/existing.png", origin + "/storage/v1/object/public/lesson-images/hidden.png")
+        self.sql("update lesson_slide set image_url=?,activity_json=?", (self.source, self.original))
+        self.approve()
+        items = flow.prepare(self.engine, self.batch, "copy", self.plan)
+        flow.apply(self.engine, items, self.plan)
+        flow.restore_or_verify(self.engine, self.plan, False)
+        self.enterContext(patch.object(final.general, "FIELDS", inv.FIELDS))
+        self.fetch = self.enterContext(patch.object(final.general, "download", return_value=png("purple")))
+        final.general.migrate(self.engine, origin, "apply")
+        self.fetch.reset_mock()
+        with self.assertRaises(ValueError):
+            flow.restore_or_verify(self.engine, self.plan, False)
+        self.key = self.item["destination"]
+        self.general_key = next(k for k in self.files if k.startswith("lesson-images/") and k != self.key)
+
+    def final_check(self, compare=True):
+        import final_media
+        files = self.files.copy()
+        with patch.object(flow, "create", side_effect=AssertionError), patch.object(media, "put", side_effect=AssertionError):
+            result = final_media.audit(self.engine, self.plan, compare, (1, 3, 1, 1), ())
+        self.assertEqual(files, self.files)
+        self.assertNotIn("hidden", json.dumps(result))
+        self.assertNotIn("https://", json.dumps(result))
+        return result
+
+    def test_final_sequential_general_substitution(self):
+        self.sequential_migrations()
+        self.sql("PRAGMA query_only=ON")
+        report = self.final_check(False)
+        self.fetch.assert_not_called()
+        self.assertEqual(report["other_changes"], {"general-pattern-only": 1})
+        self.assertEqual(report["status"], "investigate")
+        report = self.final_check()
+        self.assertEqual(report["reviewed_fields"]["whole-field-different"], 1)
+        self.assertEqual(report["reviewed_references"], {"verified": 3})
+        self.assertEqual(report["other_changes"], {"general-source-match": 1})
+        self.assertEqual(report["general_objects"], {"verified": 1})
+        self.assertEqual(report["status"], "mapped-integrity-verified")
+        self.fetch.return_value = png("red")
+        self.assertEqual(self.final_check()["other_changes"], {"general-source-mismatch": 1})
+
+    def test_final_missing_corrupt_and_tampered(self):
+        self.sequential_migrations()
+        self.files.pop(self.key)
+        self.files[self.general_key] = b"bad"
+        report = self.final_check()
+        self.assertEqual(report["reviewed_objects"], {"missing": 1})
+        self.assertEqual(report["general_objects"], {"checksum-mismatch": 1})
+        self.files[self.key] = b"bad"
+        self.assertEqual(self.final_check()["reviewed_objects"], {"checksum-mismatch": 1})
+        self.files["_slis_review/v1/rollback-" + self.plan] = b"bad"
+        self.assertEqual(self.final_check()["manifest"], "authentication-failed")
+
+    def test_final_unauthorized_change_and_duplicate(self):
+        self.sequential_migrations()
+        text = inv.read_snapshot(self.engine)[1][4, "activity_json"]
+        obj = json.loads(text)
+        obj["items"][0]["score"] = 100
+        obj["items"][0]["image_url"] = "/media/" + self.general_key
+        obj["items"].append({"image_url": "/media/" + self.key})
+        self.sql("update lesson_slide set activity_json=?", (json.dumps(obj),))
+        result = self.final_check()
+        self.assertEqual(result["reviewed_references"]["altered"], 1)
+        self.assertEqual(result["issues"]["unexpected-reviewed-reference"], 1)
+        self.assertEqual(result["other_changes"]["unexpected-field-edit"], 2)
+        self.assertEqual(result["status"], "investigate")
+        self.sql("update lesson_slide set activity_json=?", ('{"k":1,"k":2}',))
+        self.assertEqual(self.final_check()["reviewed_references"]["missing-or-invalid-field"], 2)
+
+    def test_final_private_and_lesson_drift(self):
+        self.sequential_migrations()
+        self.sql("insert into student values(1,?,null)", ("/media/" + self.key,))
+        self.sql("update lesson_slide set lesson_id=100")
+        result = self.final_check()
+        self.assertEqual(result["issues"]["privacy-category-mismatch"], 1)
+        self.assertEqual(result["reviewed_references"]["lesson-changed"], 3)
+        self.assertEqual(result["status"], "investigate")
+
+    def test_final_local_and_external_audit(self):
+        from final_media import remaining_status
+        self.assertEqual(remaining_status("/static/images/questions/g1_q30.png"), "local-tracked-image")
+        self.assertEqual(remaining_status("/static/images/questions/missing.png"), "local-missing")
+        self.assertEqual(remaining_status("https://elsewhere.invalid/?secret"), "external-unverified")
+        self.assertEqual(remaining_status("https://test.supabase.co/xxx"), "supabase-reference")
+
+    def test_final_missing_manifest_and_absent_review_key(self):
+        import final_media
+        self.plan = "a" * 64
+        result = self.final_check()
+        self.assertEqual(result["manifest"], "missing")
+        with patch.dict(os.environ, MEDIA_REVIEW_KEY=""):
+            self.assertEqual(self.final_check()["manifest"], "review-key-configuration")
+        self.assertEqual(final_media.storage_error(ClientError(
+            {"Error": {"Code": "AccessDenied"}}, "GetObject")), "access-denied")
+
+    def test_final_missing_position_and_format_only_change(self):
+        self.sequential_migrations()
+        obj = json.loads(inv.read_snapshot(self.engine)[1][4, "activity_json"])
+        self.sql("update lesson_slide set activity_json=?", (json.dumps(obj, sort_keys=True),))
+        self.assertEqual(self.final_check()["reviewed_references"]["verified"], 3)
+        del obj["items"][1]["image_bw"]
+        self.sql("update lesson_slide set activity_json=?", (json.dumps(obj),))
+        report = self.final_check()
+        self.assertEqual(report["reviewed_references"]["missing-position"], 1)
+        self.assertEqual(report["status"], "investigate")
+
+    def test_final_without_supabase_settings(self):
+        self.sequential_migrations()
+        with patch.dict(os.environ, SUPABASE_URL="", SUPABASE_SERVICE_ROLE_KEY="", SUPABASE_BUCKET=""):
+            report = self.final_check()
+        self.fetch.assert_not_called()
+        self.assertEqual(report["other_changes"], {"origin-unverified": 1})
+        self.assertEqual(report["reviewed_objects"], {"verified": 1})
+        self.assertEqual(report["general_objects"], {"verified": 1})
