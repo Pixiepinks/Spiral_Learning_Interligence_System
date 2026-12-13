@@ -46,6 +46,10 @@ def migrate(engine, origin, mode):
         raise ValueError("Invalid Supabase origin")
     prefix = origin + "/storage/v1/object/public/"
     pattern = re.compile(re.escape(prefix) + r'([\w-]+)/([\w./-]+)(?="|$)')
+    if mode == "diagnose":
+        from media_diagnostics import diagnose
+        return diagnose(engine, origin, FIELDS, PRIVATE_FIELDS, pattern,
+                        os.getenv("SUPABASE_BUCKET", "").strip())
     copies, changes = {}, []
     metadata = sa.MetaData()
     with engine.connect() as conn:
@@ -90,7 +94,7 @@ def migrate(engine, origin, mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["plan", "copy", "apply"], default="plan")
+    parser.add_argument("--mode", choices=["diagnose", "plan", "copy", "apply"], default="plan")
     args = parser.parse_args()
     try:
         url = os.environ["DATABASE_URL"]
