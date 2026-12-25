@@ -1,5 +1,6 @@
 import json
 import media_storage as media
+import group_whatsapp_client as group_whatsapp
 from lesson_review import review as lesson_review_blueprint
 from home_visits import register_home_visits, mark_admin_login, mark_teacher_login
 import os
@@ -438,6 +439,8 @@ def display_grade_with_label(grade, medium="English"):
 
 def send_whatsapp_text(to_number: str, body: str) -> bool:
     """Send a plain text WhatsApp Cloud API message."""
+    if group_whatsapp.uses_gateway(to_number):
+        return group_whatsapp.send(to_number, "text", body=(body or "").strip())
     if not is_whatsapp_enabled():
         app.logger.info("WhatsApp text send skipped: WhatsApp processing is disabled.")
         return False
@@ -499,10 +502,16 @@ def send_whatsapp_template(
     button_index: int | str = 0,
 ) -> bool:
     """Send a WhatsApp Cloud API template message with optional header/button components."""
+    if group_whatsapp.uses_gateway(to_number):
+        # Only explicitly approved SLIS template shapes are supported by the gateway.
+        if button_url_param:
+            return False
+        return group_whatsapp.send(to_number, "template", name=(template_name or "").strip(),
+            language=(language_code or "").strip(), body_params=[str(p or "") for p in (body_params or [])],
+            header_image_url=(header_image_url or "").strip())
     if not is_whatsapp_enabled():
         app.logger.info("WhatsApp template send skipped: WhatsApp processing is disabled.")
         return False
-
     token = (os.environ.get("WHATSAPP_ACCESS_TOKEN") or "").strip()
     phone_number_id = (os.environ.get("WHATSAPP_PHONE_NUMBER_ID") or "").strip()
     to_number = (to_number or "").strip()
@@ -648,6 +657,10 @@ def send_whatsapp_admin_registration_alert(student):
         app.logger.info("WhatsApp admin alert skipped: WhatsApp processing is disabled.")
         return False
 
+    if group_whatsapp.uses_gateway(student_whatsapp_number(student)):
+        # Keep pupil identity/grade details out of the shared-number admin alerts.
+        app.logger.info("SLIS gateway registration: admin can review the new account in SLIS.")
+        return False
     token = (os.environ.get("WHATSAPP_ACCESS_TOKEN") or "").strip()
     phone_number_id = (os.environ.get("WHATSAPP_PHONE_NUMBER_ID") or "").strip()
     admin_number = (os.environ.get("WHATSAPP_ADMIN_NUMBER") or "94703755777").strip()
@@ -1353,6 +1366,9 @@ def send_student_whatsapp_welcome(student, school_name: str | None = None) -> bo
         display_grade_with_label(student.grade, student.medium),
         student.username or "",
     ]
+    if group_whatsapp.uses_gateway(destination):
+        return send_whatsapp_template(destination, template_name, language_code, body_params,
+                                      header_image_url=header_image_url)
     app.logger.info(
         "Student WhatsApp welcome template=%s language=%s destination=%s body_params_count=%s image_header_present=%s",
         template_name,
@@ -4527,6 +4543,15 @@ class StudentMessage(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
+class GroupWhatsAppConsent(db.Model):
+    __tablename__ = "group_whatsapp_consent"
+    id = db.Column(db.Integer, primary_key=True)
+    student_id = db.Column(db.Integer, nullable=False, index=True)
+    recipient = db.Column(db.String(40), nullable=False)
+    consent_version = db.Column(db.String(40), nullable=False)
+    consented_at = db.Column(db.DateTime, nullable=False)
+
+
 class WhatsappMessage(db.Model):
     __tablename__ = "whatsapp_messages"
 
@@ -5941,12 +5966,21 @@ def register_student():
         if student.school_id:
             school = db.session.get(School, student.school_id)
             school_name = school.school_name if school else None
-        send_student_whatsapp_welcome(student, school_name)
+        if group_whatsapp.uses_gateway(student_whatsapp_number(student)):
+            if str(data.get("group_whatsapp_opt_in", "")).strip().lower() in {"yes", "true", "1"}:
+                consent = GroupWhatsAppConsent(student_id=student.id, recipient=student_whatsapp_number(student),
+                    consent_version="SLIS_GROUP_WELCOME_V1", consented_at=datetime.utcnow())
+                db.session.add(consent)
+                db.session.commit()
+                send_student_whatsapp_welcome(student, school_name)
+        else:
+            send_student_whatsapp_welcome(student, school_name)
     except Exception:
-        app.logger.exception("Unexpected WhatsApp student welcome error for student_id=%s", student.id)
+        db.session.rollback()
+        app.logger.warning("Student WhatsApp welcome could not be completed for student_id=%s", student.id)
 
     if is_form_submission:
-        safe_email = quote_plus(student.email or "")
+        safe_email = quote_plus(student.username or "")
         return f"""
         <!doctype html>
         <html lang="en">
@@ -6077,7 +6111,7 @@ def register_student():
               <div class="brand">SLIS • Spiral Learning Intelligence System</div>
               <div class="checkmark" aria-hidden="true">✓</div>
               <h1>Account Created Successfully!</h1>
-              <p>Your account is ready. SLIS learning updates and important alerts will be sent to your WhatsApp number.</p>
+              <p>Your account is ready. Your SLIS username is <strong>{escape(student.username or "")}</strong>. Save it for your next login.</p>
               <p class="redirecting">Redirecting to login…</p>
               <div class="progress" role="status" aria-label="Redirecting progress">
                 <div class="progress-bar"></div>
@@ -9953,6 +9987,10 @@ def admin_session_required():
 
 
 def admin_or_school_admin_session_required():
+    if group_whatsapp.enabled():
+        if group_whatsapp.private_admin():
+            return None
+        return redirect(url_for("admin_login"))
     if session.get("admin_logged_in") is True:
         return None
     if session.get("school_admin_logged_in") is True:
@@ -10052,7 +10090,7 @@ def parse_whatsapp_timestamp(value) -> datetime | None:
 
 
 def queue_whatsapp_auto_reply(to_number: str, message_id: int) -> None:
-    if not is_whatsapp_enabled():
+    if not group_whatsapp.uses_gateway(to_number) and not is_whatsapp_enabled():
         app.logger.info("WhatsApp auto reply skipped: WhatsApp processing is disabled.")
         return
 
@@ -10060,7 +10098,9 @@ def queue_whatsapp_auto_reply(to_number: str, message_id: int) -> None:
         try:
             send_whatsapp_text(
                 to_number,
-                "Thank you for contacting SLIS. We received your WhatsApp message and our team will respond soon.",
+                ("Thank you for contacting SLIS. We received your WhatsApp message. To return to PixiePinks shopping, type PIXIEPINKS."
+                 if group_whatsapp.uses_gateway(to_number) else
+                 "Thank you for contacting SLIS. We received your WhatsApp message and our team will respond soon."),
             )
         except Exception:
             app.logger.exception("WhatsApp webhook processing failed")
@@ -10094,7 +10134,7 @@ def save_incoming_whatsapp_messages(payload: dict) -> list[WhatsappMessage]:
                 from_number = (message.get("from") or "").strip()
                 wa_message_id = (message.get("id") or "").strip() or None
                 if not from_number:
-                    app.logger.error("WhatsApp webhook message skipped: missing sender. message=%s", message)
+                    app.logger.warning("WhatsApp webhook ignored message missing sender.")
                     continue
                 if wa_message_id and WhatsappMessage.query.filter_by(wa_message_id=wa_message_id).first():
                     app.logger.info("WhatsApp webhook duplicate ignored: wa_message_id=%s", wa_message_id)
@@ -10103,9 +10143,6 @@ def save_incoming_whatsapp_messages(payload: dict) -> list[WhatsappMessage]:
                 wa_id = from_number
                 message_type = message.get("type")
                 body = extract_whatsapp_message_body(message)
-                app.logger.error(f"Saving WhatsApp message from {wa_id}")
-                app.logger.error(f"Message type: {message_type}")
-                app.logger.error(f"Message body: {body}")
 
                 matched_student = find_student_for_whatsapp_number(from_number)
                 record = WhatsappMessage(
@@ -10123,7 +10160,6 @@ def save_incoming_whatsapp_messages(payload: dict) -> list[WhatsappMessage]:
                     sent_status=None,
                 )
                 db.session.add(record)
-                app.logger.error("WhatsApp message saved successfully")
                 saved_messages.append(record)
     if saved_messages:
         db.session.commit()
@@ -10169,15 +10205,9 @@ def whatsapp_webhook():
         app.logger.info("WhatsApp processing disabled; webhook acknowledged without processing.")
         return jsonify({"success": True, "processed": False}), 200
 
-    app.logger.error("=" * 80)
-    app.logger.error("WHATSAPP WEBHOOK RECEIVED")
-    app.logger.error(json.dumps(data, indent=2))
-    app.logger.error("=" * 80)
-    payload = data
-    app.logger.info("WHATSAPP_WEBHOOK_POST_RECEIVED payload=%s", payload)
+    payload = group_whatsapp.filter_legacy_payload(data)
     message_count = count_incoming_whatsapp_messages(payload)
-    if message_count == 0:
-        app.logger.info("WHATSAPP_WEBHOOK_NO_MESSAGES payload=%s", payload)
+    app.logger.info("WhatsApp webhook received count=%s", message_count)
 
     try:
         saved_messages = save_incoming_whatsapp_messages(payload)
@@ -10185,13 +10215,40 @@ def whatsapp_webhook():
     except Exception:
         db.session.rollback()
         app.logger.exception("WhatsApp webhook processing failed")
-        app.logger.exception("WhatsApp webhook POST failed while saving payload=%s", payload)
+        app.logger.exception("WhatsApp webhook POST failed while saving messages")
         return jsonify({"success": False, "message": "Webhook processing failed"}), 500
 
     for message in saved_messages:
         queue_whatsapp_auto_reply(message.from_number, message.id)
 
     return jsonify({"success": True, "saved": len(saved_messages)}), 200
+
+
+@app.post("/internal/group-whatsapp/inbound")
+def group_whatsapp_inbound():
+    if not group_whatsapp.enabled():
+        return jsonify({"success":False}), 404
+    raw = request.stream.read(group_whatsapp.MAX_BODY + 1)
+    if not group_whatsapp.verified("inbound", raw, request.headers):
+        return jsonify({"success":False}), 403
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return jsonify({"success":False}), 400
+    if not group_whatsapp.validate_relay(payload):
+        return jsonify({"success":False}), 422
+    try:
+        saved = save_incoming_whatsapp_messages(payload)
+    except SQLAlchemyError:
+        db.session.rollback()
+        # A provider retry will be deduplicated by the unique message ID.
+        return jsonify({"success":False}), 503
+    for item in saved:
+        # No acknowledgement after a stop request. The gateway prevents sends
+        # until the recipient explicitly opts in again.
+        if (item.body or "").strip().upper() not in {"STOP","UNSUBSCRIBE","SLIS STOP"}:
+            queue_whatsapp_auto_reply(item.from_number,item.id)
+    return jsonify({"success":True,"saved":len(saved)}), 200
 
 
 @app.route("/admin/whatsapp/subscribe-waba", methods=["POST"])

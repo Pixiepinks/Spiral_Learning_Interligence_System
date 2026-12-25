@@ -40,3 +40,22 @@ guardian permission, teacher vetting, responsible-adult attendance and the host'
 secret configuration. Use synthetic records for the first smoke test.
 
 Run tests with `python -m pytest -q`.
+
+## Group WhatsApp pilot
+
+The optional PixiePinks Group Communications gateway uses
+`GROUP_WHATSAPP_GATEWAY_ENABLED=true`, the same private
+`GROUP_SLIS_GATEWAY_SECRET` (32+ characters) and nonempty
+`GROUP_SLIS_PILOT_RECIPIENTS` list configured in CRM. Keep the existing
+`WHATSAPP_ENABLED` unchanged; it still controls only the original direct integration. Only the
+explicitly listed owner-controlled pilot numbers route through CRM; others
+continue their existing direct path. Gateway mode does not fall back to direct
+Meta on rejection or uncertain sends. The signed inbound endpoint accepts a
+single minimized message. The private SLIS admin inbox stays separate from
+retail data; shared/default school administrator accounts cannot view it when
+gateway mode is active. Registration displays the generated username even if a
+WhatsApp welcome is not sent, and the pilot group welcome requires explicit
+education-message permission; no private student-details admin WhatsApp alert
+is sent for group pilot signups. No production contact, API key, or live number
+should be switched during the pilot. See the CRM docs/group-whatsapp-pilot.md
+for coordinated activation and rollback.
