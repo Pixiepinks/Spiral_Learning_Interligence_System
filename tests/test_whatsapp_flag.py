@@ -104,6 +104,7 @@ class WhatsAppFeatureFlagTests(unittest.TestCase):
             "Response": Response,
             "jsonify": jsonify,
             "is_whatsapp_enabled": lambda: True,
+            "group_whatsapp": Mock(filter_legacy_payload=lambda data:data),
             "count_incoming_whatsapp_messages": Mock(return_value=1),
             "save_incoming_whatsapp_messages": save_messages,
             "queue_whatsapp_auto_reply": queue_reply,
