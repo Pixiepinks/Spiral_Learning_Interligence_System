@@ -1,7 +1,7 @@
 import json
 import media_storage as media
 from lesson_review import review as lesson_review_blueprint
-from home_visits import register_home_visits, mark_admin_login, mark_teacher_login
+from home_visits import register_home_visits, mark_admin_login, mark_teacher_login, private_admin_authenticated
 import os
 import random
 import re
@@ -6119,6 +6119,9 @@ def register_student():
 
 @app.route("/students", methods=["GET"])
 def get_students():
+    # The old JSON endpoint enumerated private pupil and guardian contacts.
+    if not private_admin_authenticated():
+        return jsonify({"success": False, "message": "Administrator login required"}), 403
     students = Student.query.order_by(Student.id.asc()).all()
     return (
         jsonify(
@@ -6141,6 +6144,7 @@ def get_students():
             }
         ),
         200,
+        {"Cache-Control": "private, no-store"},
     )
 
 
@@ -23799,7 +23803,7 @@ def student_revision_session():
     return f"<!doctype html><html><head><link rel=\"icon\" type=\"image/x-icon\" href=\"/static/images/slis-favicon.ico?v=5\"><link rel=\"shortcut icon\" type=\"image/x-icon\" href=\"/static/images/slis-favicon.ico?v=5\"><link rel=\"apple-touch-icon\" href=\"/static/images/slis-favicon.ico?v=5\"></head><body><h1>Revision Session</h1><p>Weakest skills prioritized first.</p><table border='1' cellpadding='6'><tr><th>Skill</th><th>Reason</th><th>Priority</th><th>Next Due</th></tr>{''.join(rows)}</table><p><a href='/student-dashboard'>Back to Dashboard</a></p></body></html>"
 
 
-HomeVisitEnrollment, HomeVisitSession, HomeVisitFee = register_home_visits(app, db, Student, Teacher)
+HomeVisitEnrollment, HomeVisitSession, HomeVisitFee = register_home_visits(app, db, Student, Teacher, normalize_whatsapp_number, generate_student_username_for_id)
 
 with app.app_context():
     run_startup_migrations()

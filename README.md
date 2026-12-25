@@ -40,3 +40,12 @@ guardian permission, teacher vetting, responsible-adult attendance and the host'
 secret configuration. Use synthetic records for the first smoke test.
 
 Run tests with `python -m pytest -q`.
+
+From a Home Visit pupil's detail page, administrators can create a linked A/L
+student account without a second registration. Select the medium, set a private
+temporary password and confirm guardian permission; the account uses the normal
+SLIS username and requires a password change at first login. The account and link
+are committed together. No WhatsApp welcome, administrator alert, or paid
+subscription is created by this action. Existing accounts should be linked by
+student ID instead. The legacy /students JSON listing requires a fresh private
+admin login and is no longer available anonymously.
