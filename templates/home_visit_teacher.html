@@ -1,0 +1,12 @@
+{% extends 'home_visit_base.html' %}
+{% block heading %}My home visits · {{ teacher.name }}{% endblock %}
+{% block nav %}<a href="/teacher-dashboard">Teacher dashboard</a> · <a href="/teacher-logout">Sign out</a>{% endblock %}
+{% block content %}
+<p class="muted">Sri Lanka time. Visit information is private. Confirm guardian availability before traveling and ensure a responsible adult is present.</p>
+{% for v in visits %}
+<section><div class="grid"><div><span class="tag">{{ v.kind }}{% if v.week %} · Week {{ v.week }}{% endif %}</span><h2>{{ v.enrollment.name }}</h2><p>{{ v.starts_at.strftime('%A, %d %b %Y %H:%M') }}–{{ v.ends_at.strftime('%H:%M') }}</p><h3>{{ v.topic }}</h3></div><div><p>Area: {{ v.enrollment.zone }}</p><p>Home: {{ v.enrollment.address }}</p><p>Guardian: {{ v.enrollment.guardian }}</p><p>Contact: {{ v.enrollment.phone }}</p></div></div>
+{% set last=latest_by_student.get(v.enrollment_id) %}{% if last %}<p><strong>Last recorded visit ({{ last.starts_at.strftime('%d %b') }}):</strong> {{ last.progress or last.status }}{% if last.next_steps %}<br>Next: {{ last.next_steps }}{% endif %}</p>{% endif %}
+{% if v.starts_at <= current %}<form method="post" action="{{ url_for('home_visits.record_visit',vid=v.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div class="grid"><label>Attendance<select name="status"><option>Completed</option><option>Missed</option></select></label><label>Assessment score % (required for diagnostic / mock completed)<input name="score" type="number" min="0" max="100"></label><label>Lesson details / reason missed<textarea name="progress" maxlength="1000" required></textarea></label><label>Next steps<textarea name="next_steps" maxlength="1000"></textarea></label></div><label><input type="checkbox" name="guardian_present" value="yes"> Parent/guardian or designated responsible adult present (required for completed)</label><button>Record visit</button></form>{% else %}<p class="muted">Attendance recording opens at the scheduled start time.</p>{% endif %}
+</section>
+{% else %}<section>No assigned scheduled home visits.</section>{% endfor %}
+{% endblock %}
