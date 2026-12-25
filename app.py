@@ -5972,7 +5972,10 @@ def register_student():
                     consent_version="SLIS_GROUP_WELCOME_V1", consented_at=datetime.utcnow())
                 db.session.add(consent)
                 db.session.commit()
-                send_student_whatsapp_welcome(student, school_name)
+                # Registration consent is recorded, but a non-pilot phone
+                # has not been verified as belonging to this household.
+                if group_whatsapp.pilot_allowed(student_whatsapp_number(student)):
+                    send_student_whatsapp_welcome(student, school_name)
         else:
             send_student_whatsapp_welcome(student, school_name)
     except Exception:
@@ -6153,6 +6156,10 @@ def register_student():
 
 @app.route("/students", methods=["GET"])
 def get_students():
+    # Student personal and guardian contact details are private.
+    # Require the same proof as the private SLIS WhatsApp support inbox.
+    if not group_whatsapp.private_admin():
+        return jsonify({"success": False, "error": "Administrator authentication required"}), 403
     students = Student.query.order_by(Student.id.asc()).all()
     return (
         jsonify(
@@ -6175,6 +6182,7 @@ def get_students():
             }
         ),
         200,
+        {"Cache-Control": "private, no-store"},
     )
 
 
@@ -10253,6 +10261,8 @@ def group_whatsapp_inbound():
 
 @app.route("/admin/whatsapp/subscribe-waba", methods=["POST"])
 def admin_whatsapp_subscribe_waba():
+    if group_whatsapp.enabled():
+        return "The PixiePinks group gateway owns the Meta webhook.", 409
     admin_redirect = admin_session_required()
     if admin_redirect:
         return admin_redirect
@@ -10347,6 +10357,8 @@ def admin_whatsapp_inbox_set_active_student():
     auth_redirect = admin_or_school_admin_session_required()
     if auth_redirect:
         return auth_redirect
+    if not group_whatsapp.inbox_post_allowed():
+        return "Invalid inbox request; refresh and retry.", 403
 
     conversation_number = normalize_whatsapp_match_digits(request.form.get("conversation_number"))
     student_id = _safe_int(request.form.get("student_id"))
@@ -10377,6 +10389,8 @@ def admin_whatsapp_inbox_reply():
     auth_redirect = admin_or_school_admin_session_required()
     if auth_redirect:
         return auth_redirect
+    if not group_whatsapp.inbox_post_allowed():
+        return "Invalid inbox request; refresh and retry.", 403
 
     to_number = normalize_whatsapp_match_digits(request.form.get("to_number"))
     reply_body = (request.form.get("reply_body") or "").strip()
@@ -10412,9 +10426,11 @@ def admin_whatsapp_inbox():
     if auth_redirect:
         return auth_redirect
 
+    csrf_token = escape(group_whatsapp.inbox_csrf_token()) if group_whatsapp.enabled() else ""
     search_term = (request.args.get("q") or "").strip()
     selected_number = normalize_whatsapp_match_digits(request.args.get("conversation"))
-    messages = _whatsapp_inbox_base_query().order_by(WhatsappMessage.created_at.asc()).limit(1000).all()
+    # Show the most recent messages, not the first 1000 ever received.
+    messages = _whatsapp_inbox_base_query().order_by(WhatsappMessage.created_at.desc(), WhatsappMessage.id.desc()).limit(1000).all()
 
     conversations = {}
     all_students = Student.query.all()
@@ -10543,6 +10559,7 @@ def admin_whatsapp_inbox():
             active_badge = "<span class='active-student-badge'>Active student</span>" if is_active else ""
             button = "<button type='button' class='active-button current' disabled>Active student</button>" if is_active else f"""
               <form method="post" action="{url_for('admin_whatsapp_inbox_set_active_student')}" class="set-active-form">
+                <input type="hidden" name="group_whatsapp_csrf" value="{csrf_token}">
                 <input type="hidden" name="conversation_number" value="{escape(selected_number)}">
                 <input type="hidden" name="student_id" value="{student.id}">
                 <button type="submit" class="active-button">Set active student</button>
@@ -10631,6 +10648,7 @@ def admin_whatsapp_inbox():
           {matched_students_card(matched_students, active_student, selected_number)}
           <section class="messages">{''.join(selected_messages)}</section>
           <form class="reply-box" method="post" action="{url_for('admin_whatsapp_inbox_reply')}">
+            <input type="hidden" name="group_whatsapp_csrf" value="{csrf_token}">
             <input type="hidden" name="to_number" value="{escape(selected_number)}">
             <textarea name="reply_body" rows="3" placeholder="Type a helpful SLIS support reply…" required></textarea>
             <button type="submit">Send WhatsApp Reply</button>
@@ -10646,7 +10664,7 @@ def admin_whatsapp_inbox():
         """
 
     subscribe_waba_form = ""
-    if session.get("admin_logged_in") is True:
+    if session.get("admin_logged_in") is True and not group_whatsapp.enabled():
         subscribe_waba_form = """
           <details class="settings">
             <summary>WhatsApp settings</summary>
@@ -10760,7 +10778,7 @@ def admin_whatsapp_inbox():
         </main>
       </body>
     </html>
-    """
+    """, 200, {"Cache-Control": "private, no-store"}
 
 
 def _safe_int(value):
@@ -21449,6 +21467,7 @@ def admin_ai_generate_questions():
 def admin_logout():
     session.pop("admin_logged_in", None)
     session.pop("home_visit_admin", None)
+    session.pop("group_whatsapp_csrf", None)
     return redirect(url_for("admin_login"))
 
 
