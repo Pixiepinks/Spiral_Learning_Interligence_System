@@ -1,6 +1,7 @@
 import json
 import media_storage as media
 from lesson_review import review as lesson_review_blueprint
+from home_visits import register_home_visits, mark_admin_login, mark_teacher_login
 import os
 import random
 import re
@@ -8995,6 +8996,7 @@ def teacher_login():
     if teacher and check_password_hash(teacher.password_hash, password):
         session["teacher_logged_in"] = True
         session["teacher_id"] = teacher.id
+        mark_teacher_login(teacher)
         return redirect(url_for("teacher_dashboard"))
 
     teacher_email, teacher_password = get_teacher_credentials()
@@ -9003,6 +9005,7 @@ def teacher_login():
 
     session["teacher_logged_in"] = True
     session["teacher_id"] = 1
+    mark_teacher_login(None)
     return redirect(url_for("teacher_dashboard"))
 
 
@@ -9083,6 +9086,7 @@ def teacher_dashboard():
       <head><link rel="icon" type="image/x-icon" href="/static/images/slis-favicon.ico?v=5"><link rel="shortcut icon" type="image/x-icon" href="/static/images/slis-favicon.ico?v=5"><link rel="apple-touch-icon" href="/static/images/slis-favicon.ico?v=5"><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Teacher Dashboard</title></head>
       <body>
         <h1>Teacher Dashboard</h1>
+        <p><a href='/home-visits/teacher'>Home Visit Rapid Programme</a></p>
         <p><a href='/teacher/create-class'>Create Class</a></p>
         <p><a href='/teacher/chapter-progress'>Chapter Progress</a></p>
         <table style='border-collapse:collapse;width:100%;'>
@@ -9774,6 +9778,7 @@ def teacher_create_class_test(class_id: int):
 def teacher_logout():
     session.pop("teacher_logged_in", None)
     session.pop("teacher_id", None)
+    session.pop("home_visit_teacher", None)
     return redirect(url_for("teacher_login"))
 
 
@@ -11641,6 +11646,7 @@ def admin_login():
         return "<h2>Invalid admin credentials</h2><p><a href='/admin-login'>Try again</a></p>", 401
 
     session["admin_logged_in"] = True
+    mark_admin_login()
     return redirect(url_for("admin_dashboard"))
 
 
@@ -12349,6 +12355,7 @@ def admin_dashboard():
         <p><strong>Average SkillScan score:</strong> {average_skillscan_score}%</p>
         <p><strong>Average practice score:</strong> {average_practice_score}%</p>
         <h2>Quick Links</h2>
+        <p><a href='/home-visits/'>Home Visit Rapid Programme</a></p>
         <p><a href='/admin/students'>Manage Students</a></p>
         <p><a href='/register-form'>Register Student</a></p>
         <p><a href='/admin/questions'>Manage Questions</a></p>
@@ -21384,6 +21391,7 @@ def admin_ai_generate_questions():
 @app.route("/admin-logout", methods=["GET"])
 def admin_logout():
     session.pop("admin_logged_in", None)
+    session.pop("home_visit_admin", None)
     return redirect(url_for("admin_login"))
 
 
@@ -23790,6 +23798,8 @@ def student_revision_session():
     db.session.commit()
     return f"<!doctype html><html><head><link rel=\"icon\" type=\"image/x-icon\" href=\"/static/images/slis-favicon.ico?v=5\"><link rel=\"shortcut icon\" type=\"image/x-icon\" href=\"/static/images/slis-favicon.ico?v=5\"><link rel=\"apple-touch-icon\" href=\"/static/images/slis-favicon.ico?v=5\"></head><body><h1>Revision Session</h1><p>Weakest skills prioritized first.</p><table border='1' cellpadding='6'><tr><th>Skill</th><th>Reason</th><th>Priority</th><th>Next Due</th></tr>{''.join(rows)}</table><p><a href='/student-dashboard'>Back to Dashboard</a></p></body></html>"
 
+
+HomeVisitEnrollment, HomeVisitSession, HomeVisitFee = register_home_visits(app, db, Student, Teacher)
 
 with app.app_context():
     run_startup_migrations()

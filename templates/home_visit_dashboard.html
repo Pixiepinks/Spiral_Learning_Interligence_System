@@ -1,0 +1,31 @@
+{% extends 'home_visit_base.html' %}
+{% block content %}
+<p class="muted">Home-based one-to-one tuition · 20-student pilot · 200-student target · Sri Lanka time</p>
+<div class="metrics">
+<div class="metric"><span>Enrolled / target</span><strong>{{ counts.Enrolled }} / 200</strong><small>20-student pilot milestone</small></div>
+<div class="metric"><span>Interested</span><strong>{{ counts.Interested }}</strong></div>
+<div class="metric"><span>Diagnostic completed</span><strong>{{ counts['Diagnostic completed'] }}</strong></div>
+<div class="metric"><span>Overdue visit records</span><strong>{{ overdue }}</strong></div>
+<div class="metric"><span>Completed visits</span><strong>{{ completed_visits }}</strong></div>
+<div class="metric"><span>This month received (Rs.)</span><strong>{{ "{:,}".format(fee_received) }}</strong><small>Balance {{ "{:,}".format(fee_due-fee_received) }}</small></div>
+<div class="metric"><span>Completed programme</span><strong>{{ counts.Completed }}</strong></div>
+</div>
+<section><h2>Register student / free diagnostic</h2>
+<form method="post" action="{{ url_for('home_visits.create_enrollment') }}"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+<div class="grid"><label>Student name<input name="name" required maxlength="120"></label>
+<label>Existing SLIS student ID (optional)<input type="number" min="1" name="student_id"></label>
+<label>Parent / guardian name<input name="guardian" required maxlength="120"></label>
+<label>Guardian contact number<input type="tel" name="phone" required maxlength="30"></label>
+<label>Service area<select name="zone" required>{% for z in zones %}<option>{{ z }}</option>{% endfor %}</select></label>
+<label>Home address<textarea required name="address" maxlength="500"></textarea></label></div>
+<label><input type="checkbox" name="consent" value="yes" required> Student/guardian has agreed to this contact registration and home visit; a responsible adult will be present.</label>
+<button>Register student</button></form></section>
+<section><h2>Student pipeline</h2><form class="toolbar" method="get"><label>Area<select name="zone"><option value="">All areas</option>{% for z in zones %}<option {% if z==zone %}selected{% endif %}>{{ z }}</option>{% endfor %}</select></label>
+<label>Stage<select name="stage"><option value="">All stages</option>{% for s in stages %}<option {% if s==stage %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></label><button class="secondary">Filter</button></form>
+<div class="table"><table><thead><tr><th>Student</th><th>Area</th><th>Stage</th><th>Assigned teacher</th><th>Action</th></tr></thead><tbody>
+{% for r in records %}<tr><td>{{ r.name }}</td><td>{{ r.zone }}</td><td><span class="tag">{{ r.stage }}</span></td><td>{{ r.teacher.name if r.teacher else 'Unassigned' }}</td><td><a href="{{ url_for('home_visits.detail',eid=r.id) }}">Manage</a></td></tr>{% else %}<tr><td colspan="5">No students in this view.</td></tr>{% endfor %}</tbody></table></div></section>
+<div class="grid"><section><h2>Teacher allocation</h2><p class="muted">Planning capacity: 14 enrolled pupils per teacher. At 200, plan 15 teachers plus relief cover.</p>
+<div class="table"><table><thead><tr><th>Teacher</th><th>Enrolled load</th></tr></thead><tbody>{% for t in teachers %}<tr><td>{{ t.name }}</td><td><span class="tag {% if loads.get(t.id,0)>=14 %}warn{% endif %}">{{ loads.get(t.id,0) }} / 14</span></td></tr>{% else %}<tr><td colspan="2">No individual teachers yet.</td></tr>{% endfor %}</tbody></table></div>
+<details><summary>Create individual teacher login</summary><form method="post" action="{{ url_for('home_visits.create_teacher') }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><label>Name<input name="name" maxlength="120" required></label><label>Email<input type="email" name="email" maxlength="120" required></label><label>Private password (16+ characters)<input type="password" name="password" minlength="16" maxlength="128" autocomplete="new-password" required></label><button>Create account</button></form></details></section>
+<section><h2>Upcoming visits</h2><div class="table"><table><thead><tr><th>Date / time</th><th>Student / area</th><th>Teacher</th></tr></thead><tbody>{% for v in upcoming %}<tr><td>{{ v.starts_at.strftime('%d %b %H:%M') }}<br>{{ v.kind }}</td><td><a href="{{ url_for('home_visits.detail',eid=v.enrollment_id) }}">{{ v.enrollment.name }}</a><br>{{ v.enrollment.zone }}</td><td>{{ v.teacher.name }}</td></tr>{% else %}<tr><td colspan="3">No upcoming visits.</td></tr>{% endfor %}</tbody></table></div></section></div>
+{% endblock %}

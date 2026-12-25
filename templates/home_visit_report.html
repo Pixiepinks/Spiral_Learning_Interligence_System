@@ -1,0 +1,8 @@
+{% extends 'home_visit_base.html' %}
+{% block heading %}Monthly progress report · {{ month.strftime('%B %Y') }}{% endblock %}
+{% block nav %}<a class="no-print" href="{{ url_for('home_visits.detail',eid=row.id) }}">Back to student</a>{% endblock %}
+{% block content %}
+<section><h2>{{ row.name }} · 2027 A/L Accounting</h2><p>Home Visit Rapid Programme · {{ month.strftime('%B %Y') }}</p>
+<div class="metrics"><div class="metric"><span>Completed</span><strong>{{ counts.Completed }}</strong></div><div class="metric"><span>Missed</span><strong>{{ counts.Missed }}</strong></div><div class="metric"><span>Scheduled (not recorded)</span><strong>{{ counts.Scheduled }}</strong></div><div class="metric"><span>Cancelled</span><strong>{{ counts.Cancelled }}</strong></div><div class="metric"><span>Latest recorded assessment</span><strong>{{ (latest.score|string+'%') if latest else '—' }}</strong>{% if latest %}<small>{{ latest.kind }} · {{ latest.starts_at.strftime('%d %b') }}</small>{% endif %}</div></div>
+<div class="table"><table><thead><tr><th>Date</th><th>Teacher</th><th>Topic</th><th>Status</th><th>Score</th><th>Progress and next steps</th></tr></thead><tbody>{% for v in visits %}<tr><td>{{ v.starts_at.strftime('%d %b') }}</td><td>{{ v.teacher.name }}</td><td>{{ v.topic }}</td><td>{{ v.status }}</td><td>{{ (v.score|string+'%') if v.score is not none else '—' }}</td><td>{{ v.progress or '—' }}{% if v.next_steps %}<br>Next: {{ v.next_steps }}{% endif %}</td></tr>{% else %}<tr><td colspan="6">No visits for this month.</td></tr>{% endfor %}</tbody></table></div><p class="muted">Scores reflect recorded assessments, not predicted examination results.</p><button class="no-print" onclick="window.print()">Print / Save PDF</button></section>
+{% endblock %}
