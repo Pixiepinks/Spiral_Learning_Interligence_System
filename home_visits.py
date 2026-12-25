@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import uuid
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -58,7 +59,13 @@ def mark_teacher_login(teacher):
         session["home_visit_teacher"] = signature(f"home-visit-teacher:{teacher.id}:{teacher.password_hash}")
 
 
-def register_home_visits(app, db, Student, Teacher):
+def private_admin_authenticated():
+    return (session.get("admin_logged_in") is True and secure_config()
+            and hmac.compare_digest(session.get("home_visit_admin", ""),
+                signature("home-visit-admin:" + os.environ["ADMIN_EMAIL"] + ":" + os.environ["ADMIN_PASSWORD"])))
+
+
+def register_home_visits(app, db, Student, Teacher, normalize_phone, generate_username):
     bp = Blueprint("home_visits", __name__, url_prefix="/home-visits")
 
     class Enrollment(db.Model):
@@ -109,9 +116,7 @@ def register_home_visits(app, db, Student, Teacher):
                           db.CheckConstraint("due >= 0 AND received >= 0 AND received <= due"))
 
     def admin_ok():
-        return (session.get("admin_logged_in") is True and secure_config()
-                and hmac.compare_digest(session.get("home_visit_admin", ""),
-                    signature("home-visit-admin:" + os.environ["ADMIN_EMAIL"] + ":" + os.environ["ADMIN_PASSWORD"])))
+        return private_admin_authenticated()
 
     def teacher_identity():
         if session.get("teacher_logged_in") is not True or not secure_config():
@@ -250,6 +255,49 @@ def register_home_visits(app, db, Student, Teacher):
         fees = Fee.query.filter_by(enrollment_id=eid).order_by(Fee.month.desc()).all()
         return render("home_visit_detail.html", row=row, visits=visits, fees=fees,
                       teachers=Teacher.query.order_by(Teacher.name).all())
+
+    @bp.post("/enrolments/<int:eid>/create-login")
+    def create_login(eid):
+        row = get_enrollment(eid, lock=True)
+        try:
+            if row.student_id is not None:
+                raise ValueError("An SLIS student is already linked. Use their existing login.")
+            if row.stage in ("Completed", "Withdrawn"):
+                raise ValueError("This programme registration is closed.")
+            if request.form.get("account_consent") != "yes":
+                raise ValueError("Confirm permission to create the student's account.")
+            medium = field("medium", 20)
+            if medium not in ("Sinhala", "English"):
+                raise ValueError("Select Sinhala or English medium.")
+            password = request.form.get("password", "")
+            if not 12 <= len(password) <= 128 or password != request.form.get("confirm_password"):
+                raise ValueError("Enter a matching temporary password of 12–128 characters.")
+            phone, error = normalize_phone(row.phone)
+            if error or not phone:
+                raise ValueError("Update the guardian contact to a valid Sri Lankan WhatsApp number first.")
+            # Phone may be shared by siblings. Never merge or overwrite accounts;
+            # only flag a likely duplicate of the same named student.
+            candidates = Student.query.filter(db.func.lower(Student.name) == row.name.lower()).all()
+            for candidate in candidates:
+                existing_phone, _ = normalize_phone(candidate.whatsapp_number or candidate.mobile)
+                if existing_phone == phone:
+                    raise ValueError("An account with this student's name and contact already exists. Confirm its ID in Manage Students and link it instead.")
+            student = Student(name=row.name, grade="AL", medium=medium,
+                              mobile=phone, whatsapp_number=phone, email=None,
+                              parent_email=None, username=f"TMP-{uuid.uuid4().hex}",
+                              school_id=None, password_hash=generate_password_hash(password),
+                              force_password_change=True)
+            db.session.add(student)
+            db.session.flush()
+            student.username = generate_username(student.id)
+            row.student_id = student.id
+            # Commit account and linkage together. Do not use the public registration
+            # handler, which can send WhatsApp welcome and admin notifications.
+            db.session.commit()
+            flash("Student login created and linked. Share the username and temporary password privately. No WhatsApp message was sent.", "success")
+        except (ValueError, IntegrityError) as exc:
+            return failure(exc, "home_visits.detail", eid=eid)
+        return redirect(url_for("home_visits.detail", eid=eid), code=303)
 
     @bp.post("/enrolments/<int:eid>/contact")
     def update_contact(eid):

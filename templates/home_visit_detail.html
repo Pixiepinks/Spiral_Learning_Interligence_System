@@ -8,6 +8,21 @@
 <label>Assigned teacher<select name="teacher_id"><option value="">Unassigned</option>{% for t in teachers %}<option value="{{ t.id }}" {% if row.teacher_id==t.id %}selected{% endif %}>{{ t.name }}</option>{% endfor %}</select></label>
 <label>Stage<select name="stage">{% for s in stages %}<option {% if s==row.stage %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></label><button>Save assignment</button></form>
 </section>
+<section><h2>SLIS student login</h2>
+{% if row.student_id and row.student %}
+<p><span class="tag">Linked</span> · Student ID {{ row.student_id }}</p>
+<p><strong>Username:</strong> {{ row.student.username or 'Not yet assigned' }}</p><p><strong>Medium:</strong> {{ row.student.medium or 'Not set' }}</p>
+<p><a class="button secondary" href="/admin/students/{{ row.student_id }}/edit">Manage student account / reset password</a> <a href="/login">Student login page</a></p>
+{% else %}
+<p class="muted">Create a real SLIS A/L account for this pupil, linked automatically to the Home Visit enrolment. Use an existing student ID instead if the pupil already has an account.</p>
+<form method="post" action="{{ url_for('home_visits.create_login',eid=row.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}">
+<div class="grid"><label>Grade<input value="A/L" disabled></label><label>Medium<select name="medium" required><option value="">Choose medium</option><option>Sinhala</option><option>English</option></select></label>
+<label>Temporary password (12+ characters)<input type="password" name="password" minlength="12" maxlength="128" autocomplete="new-password" required></label>
+<label>Repeat temporary password<input type="password" name="confirm_password" minlength="12" maxlength="128" autocomplete="new-password" required></label></div>
+<label><input type="checkbox" name="account_consent" value="yes" required> Confirm permission to create an account with the recorded guardian contact number.</label>
+<p class="muted">The student must change the temporary password at first login. No welcome or admin WhatsApp message is sent by this action. No paid subscription is created.</p>
+<button>Create Student Login</button></form>
+{% endif %}</section>
 <section><h2>Schedule home visits</h2><p class="muted">Two-hour visits by default. A 30-minute travel gap is protected between appointments. Schedule a free diagnostic first, then enroll to schedule revision or mocks.</p>
 <form method="post" action="{{ url_for('home_visits.schedule',eid=row.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf }}"><div class="grid">
 <label>Type<select name="kind">{% for k in kinds %}<option>{{ k }}</option>{% endfor %}</select></label><label>Start (Sri Lanka)<input type="datetime-local" name="starts_at" required></label><label>Duration minutes<input type="number" name="duration" min="30" max="180" value="120" required></label><label>Revision week (for single revision)<input name="week" type="number" min="1" max="16" value="1"></label><label>Diagnostic / mock topic (optional)<input name="topic" maxlength="150"></label></div>

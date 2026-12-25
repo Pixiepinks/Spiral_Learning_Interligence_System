@@ -22,6 +22,16 @@ def system(monkeypatch):
     class Student(db.Model):
         id = db.Column(db.Integer, primary_key=True)
         name = db.Column(db.String)
+        grade = db.Column(db.String)
+        medium = db.Column(db.String)
+        username = db.Column(db.String, unique=True)
+        email = db.Column(db.String)
+        parent_email = db.Column(db.String)
+        mobile = db.Column(db.String)
+        whatsapp_number = db.Column(db.String)
+        school_id = db.Column(db.Integer)
+        password_hash = db.Column(db.String)
+        force_password_change = db.Column(db.Boolean, default=False)
 
     class Teacher(db.Model):
         id = db.Column(db.Integer, primary_key=True)
@@ -29,7 +39,15 @@ def system(monkeypatch):
         email = db.Column(db.String, unique=True)
         password_hash = db.Column(db.String)
 
-    Enrollment, Visit, Fee = hv.register_home_visits(app, db, Student, Teacher)
+    def phone(raw):
+        if raw and len(raw) == 10 and raw.startswith("07") and raw.isdigit():
+            return "+94" + raw[1:], None
+        if raw and len(raw) == 12 and raw.startswith("+947") and raw[1:].isdigit():
+            return raw, None
+        return None, "Invalid phone"
+
+    Enrollment, Visit, Fee = hv.register_home_visits(app, db, Student, Teacher, phone,
+                                                      lambda sid: f"SLIS2027{sid:05d}")
     with app.app_context():
         db.create_all()
         db.session.add_all([Teacher(name="Teacher A", email="a@example.test", password_hash=generate_password_hash("test-teacher-one-password")),
@@ -189,3 +207,55 @@ def test_duplicate_revision_cancel_and_fee_validation(system):
     with app.app_context():
         assert Fee.query.count() == 0
         assert Visit.query.count() == 2
+
+
+def test_create_student_login_and_link_atomically(system):
+    app, db, Enrollment, Visit, Fee, _ = system
+    c = admin(app)
+    enroll(c)
+    payload = dict(medium="Sinhala", password="SyntheticPass123!", confirm_password="SyntheticPass123!", account_consent="yes")
+    url = "/home-visits/enrolments/1/create-login"
+    assert b"Create Student Login" in c.get("/home-visits/enrolments/1").data
+    assert app.test_client().post(url, data=payload).status_code == 403
+    assert c.post(url, data=payload).status_code == 400
+    assert b"Confirm permission" in post(c, url, **dict(payload, account_consent="")).data
+    assert b"matching temporary password" in post(c, url, **dict(payload, confirm_password="bad")).data
+    response = post(c, url, **payload)
+    assert b"Student login created and linked" in response.data
+    assert b"SLIS202700002" in response.data
+    assert b"SyntheticPass123!" not in response.data
+    with app.app_context():
+        row = db.session.get(Enrollment, 1)
+        assert row.student.name == "Pupil A"
+        assert row.student.grade == "AL" and row.student.medium == "Sinhala"
+        assert row.student.mobile == "+94700000000"
+        assert row.student.force_password_change
+        assert row.student.password_hash != payload["password"]
+        assert check_password_hash(row.student.password_hash, payload["password"])
+        assert row.stage == "Interested"
+        assert row.student.username == "SLIS202700002"
+    assert b"already linked" in post(c, url, **payload).data
+    enroll(c)
+    assert b"already exists" in post(c, "/home-visits/enrolments/2/create-login", **payload).data
+    with app.app_context():
+        model = Enrollment.student.property.mapper.class_
+        assert model.query.count() == 2
+        assert db.session.get(Enrollment, 2).student_id is None
+
+
+def test_legacy_student_listing_rejects_anonymous_before_query():
+    import ast
+    from flask import jsonify
+    from unittest.mock import Mock
+    path = Path(__file__).resolve().parents[1] / "app.py"
+    tree = ast.parse(path.read_text())
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "get_students")
+    node.decorator_list = []
+    student_model = Mock()
+    namespace = {"private_admin_authenticated": lambda: False, "jsonify": jsonify, "Student": student_model}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace)
+    app = Flask(__name__)
+    with app.test_request_context("/students"):
+        _, status = namespace["get_students"]()
+    assert status == 403
+    student_model.query.order_by.assert_not_called()
