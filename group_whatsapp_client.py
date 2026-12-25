@@ -4,11 +4,12 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 
 import requests
-from flask import session
+from flask import session, request
 from home_visits import secure_config, signature
 
 OUTBOUND_URL = "https://pixiepinksledger-production.up.railway.app/internal/group-whatsapp/slis/send"
@@ -26,16 +27,26 @@ def normalized(number):
     return number if re.fullmatch(r"[1-9]\d{7,14}",number) else None
 
 
+def live_enabled():
+    return os.getenv("GROUP_SLIS_LIVE_ENABLED", "").strip().lower() in {"true","1","yes","on"}
+
+
+def pilot_numbers():
+    return {normalized(x) for x in os.getenv("GROUP_SLIS_PILOT_RECIPIENTS","").split(",") if x.strip()}
+
+
+def pilot_allowed(number):
+    return normalized(number) is not None and normalized(number) in pilot_numbers()
+
+
 def uses_gateway(number):
-    if not enabled():
-        return False
-    pilot=os.getenv("GROUP_SLIS_PILOT_RECIPIENTS","").strip()
-    return bool(pilot) and normalized(number) is not None and normalized(number) in {normalized(x) for x in pilot.split(",") if x.strip()}
+    return enabled() and normalized(number) is not None and (live_enabled() or pilot_allowed(number))
 
 
 def configured():
+    pilots = pilot_numbers()
     return (len(os.getenv("GROUP_SLIS_GATEWAY_SECRET","")) >= 32
-            and bool(os.getenv("GROUP_SLIS_PILOT_RECIPIENTS","").strip()))
+            and None not in pilots and (live_enabled() or bool(pilots)))
 
 
 def signed_headers(direction, body, timestamp=None):
@@ -58,10 +69,26 @@ def private_admin():
                 signature("home-visit-admin:"+os.environ["ADMIN_EMAIL"]+":"+os.environ["ADMIN_PASSWORD"])))
 
 
+def inbox_csrf_token():
+    if "group_whatsapp_csrf" not in session:
+        session["group_whatsapp_csrf"] = secrets.token_urlsafe(32)
+    return session["group_whatsapp_csrf"]
+
+
+def inbox_post_allowed():
+    if not enabled():
+        return True
+    stored = session.get("group_whatsapp_csrf", "")
+    submitted = request.form.get("group_whatsapp_csrf", "")
+    return bool(private_admin() and stored and submitted.isascii() and hmac.compare_digest(stored, submitted))
+
+
 def send(number, kind, *, post=requests.post, **kwargs):
     """No direct Meta fallback on uncertain or rejected gateway transport."""
     recipient=normalized(number)
     if not configured() or not recipient or not uses_gateway(recipient):
+        return False
+    if kind == "template" and not pilot_allowed(recipient):
         return False
     data={"request_id":str(uuid.uuid4()),"recipient":recipient,"type":kind,**kwargs}
     raw=json.dumps(data,separators=(",",":"),ensure_ascii=False).encode()

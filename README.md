@@ -59,3 +59,14 @@ education-message permission; no private student-details admin WhatsApp alert
 is sent for group pilot signups. No production contact, API key, or live number
 should be switched during the pilot. See the CRM docs/group-whatsapp-pilot.md
 for coordinated activation and rollback.
+
+### Shared WhatsApp live inbound support
+
+With both services deployed and the owner pilot verified, set
+`GROUP_SLIS_LIVE_ENABLED=true` on SLIS first and then on CRM. Keep
+`GROUP_WHATSAPP_GATEWAY_ENABLED=true` on SLIS, the original legacy
+`WHATSAPP_ENABLED=false`, and matching existing secret/pilot settings.
+Only recipient-initiated SLIS text support is opened to non-pilot numbers;
+proactive registration templates stay pilot-only until verified household
+ownership and approval. The student-directory API now requires private
+administrator authentication, independent of WhatsApp flags.
